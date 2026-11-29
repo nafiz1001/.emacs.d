@@ -13,6 +13,9 @@
 ;; - `freezeman-frontend': "npm start" in the frontend.
 ;; - `freezeman-shell': Django shell in an inferior Python buffer.
 ;; - `freezeman-eglot-setup': run the language servers through Eglot.
+;; - `freezeman-flymake-eslint-setup': show ESLint diagnostics
+;;   beside the Eglot diagnostics.  ESLint only reports.  It does not
+;;   fix the code.
 ;;
 ;; All of them run in the `dev' container of oci/compose.dev.yaml
 ;; (see oci/DEVELOPMENT.md of the checkout).  They use
@@ -26,7 +29,8 @@
 ;; mount the checkout at its host path: set CONTAINER_FMS_ROOT in
 ;; oci/.env to the absolute path of the checkout, then rebuild the
 ;; images.  The servers (basedpyright-langserver and
-;; typescript-language-server) must be on the PATH of `dev'.
+;; typescript-language-server) and eslint_d must be on the PATH of
+;; `dev'.
 ;; compose.emacs.yaml adds them through a volume.  Its header has the
 ;; command that installs them.
 ;;
@@ -40,9 +44,10 @@
 ;;   (use-package freezeman
 ;;     :load-path "path/to/freezeman"
 ;;     :commands (freezeman-backend freezeman-frontend freezeman-shell
-;;                freezeman-eglot-setup)
-;;     :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
-;;            . freezeman-eglot-setup)
+;;                freezeman-eglot-setup freezeman-flymake-eslint-setup)
+;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
+;;             . freezeman-eglot-setup)
+;;            (eglot-managed-mode . freezeman-flymake-eslint-setup))
 ;;     :custom
 ;;     (freezeman-project-root "~/projects/freezeman/"))
 
@@ -50,8 +55,10 @@
 
 (require 'project)
 (require 'subr-x)
+(require 'flymake)
 
 (defvar eglot-server-programs)
+(declare-function eglot-managed-p "eglot")
 (defvar python-shell-prompt-detect-enabled)
 
 (defgroup freezeman nil
@@ -296,6 +303,150 @@ modes."
       (let ((entry (cons major-mode #'freezeman-eglot-contact))
             (global (bound-and-true-p eglot-server-programs)))
         (setq-local eglot-server-programs (cons entry global))))))
+
+;; Eglot gives a buffer one language server, so ESLint runs as a second
+;; Flymake backend.  lisp/freezeman/freezeman-tests.el tests these
+;; functions.
+
+(defvar-local freezeman--eslint-process nil
+  "Last ESLint process that `freezeman-flymake-eslint' started.")
+
+;;;###autoload
+(defun freezeman-flymake-eslint-setup ()
+  "Make Flymake run ESLint in `dev' on this buffer.
+Do this only if Eglot manages the buffer, the mode is a JavaScript or
+TypeScript mode, and the file is in a Freezeman checkout.  Return
+non-nil if the buffer got the backend.  Put this function on
+`eglot-managed-mode-hook'."
+  (when (and buffer-file-name
+             (fboundp 'eglot-managed-p)
+             (eglot-managed-p)
+             (derived-mode-p 'js-base-mode 'typescript-ts-base-mode))
+    (let ((root (freezeman--find-root)))
+      (when (and root (file-in-directory-p buffer-file-name root))
+        ;; Eglot sets the global backends of the buffer before it runs
+        ;; `eglot-managed-mode-hook', so this addition stays.
+        (add-hook 'flymake-diagnostic-functions #'freezeman-flymake-eslint
+                  nil t)
+        t))))
+
+(defun freezeman-flymake-eslint (report-fn &rest _args)
+  "Flymake backend that runs eslint_d in `dev' on the buffer text.
+Call REPORT-FN with the diagnostics."
+  (when (process-live-p freezeman--eslint-process)
+    (kill-process freezeman--eslint-process))
+  (let* ((root (freezeman--root))
+         (file (expand-file-name buffer-file-name))
+         ;; ESLint 9 looks for the flat config and node_modules/eslint
+         ;; in its working directory, not in the directory of the file.
+         (package-dir (or (locate-dominating-file file "package.json")
+                          root))
+         (workdir (directory-file-name package-dir))
+         (compose-args (freezeman--compose-args root))
+         ;; -T: no pseudo-TTY.  A TTY would change the bytes of the JSON
+         ;; output.
+         (command (append (list "podman-compose") compose-args
+                          (list "exec" "-T" "--workdir" workdir "dev"
+                                "eslint_d" "--stdin" "--stdin-filename" file
+                                "--format" "json")))
+         (output (generate-new-buffer " *freezeman-eslint*"))
+         (stderr (generate-new-buffer " *freezeman-eslint stderr*"))
+         (process (make-process :name "freezeman-eslint"
+                                :buffer output
+                                :stderr stderr
+                                :command command
+                                :connection-type 'pipe
+                                :noquery t
+                                :sentinel #'freezeman--flymake-eslint-sentinel)))
+    (process-put process 'freezeman-source (current-buffer))
+    (process-put process 'freezeman-report-fn report-fn)
+    (process-put process 'freezeman-stderr stderr)
+    (setq freezeman--eslint-process process)
+    (save-restriction
+      (widen)
+      (process-send-region process (point-min) (point-max)))
+    (process-send-eof process)))
+
+(defun freezeman--flymake-eslint-sentinel (process _event)
+  "Report the result of the ESLint PROCESS to Flymake when it ends.
+Ignore the result if the buffer started a newer process."
+  (let ((state (process-status process)))
+    (when (memq state '(exit signal))
+      (let ((source (process-get process 'freezeman-source))
+            (report-fn (process-get process 'freezeman-report-fn))
+            (output (process-buffer process))
+            (stderr (process-get process 'freezeman-stderr)))
+        (unwind-protect
+            (let ((current (and (buffer-live-p source)
+                                (buffer-local-value 'freezeman--eslint-process
+                                                    source)))
+                  (status (process-exit-status process)))
+              (cond
+               ((not (eq process current)))
+               ;; ESLint exits with 1 if it finds errors.
+               ((and (eq state 'exit) (memq status '(0 1)))
+                (let* ((results (with-current-buffer output
+                                  (goto-char (point-min))
+                                  (json-parse-buffer :object-type 'plist
+                                                     :array-type 'list
+                                                     :null-object nil
+                                                     :false-object nil)))
+                       (messages (mapcan (lambda (result)
+                                           (let ((result-messages
+                                                  (plist-get result :messages)))
+                                             (copy-sequence result-messages)))
+                                         results))
+                       ;; A message with no line is about the whole file,
+                       ;; for example "File ignored".
+                       (located (seq-filter (lambda (message)
+                                              (plist-get message :line))
+                                            messages))
+                       (diagnostics (with-current-buffer source
+                                      (mapcar #'freezeman--eslint-diagnostic
+                                              located))))
+                  (funcall report-fn diagnostics)))
+               (t
+                (let* ((text (with-current-buffer stderr
+                               (string-trim (buffer-string))))
+                       (explanation (format "eslint_d in dev failed (%s): %s"
+                                            status text)))
+                  (funcall report-fn :panic :explanation explanation)))))
+          (kill-buffer output)
+          (kill-buffer stderr))))))
+
+(defun freezeman--eslint-position (line column)
+  "Return the position of the 1-based LINE and COLUMN of ESLint.
+Stay on LINE if COLUMN is after its end."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let ((lines-down (1- line)))
+        (forward-line lines-down))
+      (let* ((offset (1- column))
+             (position (+ (point) offset)))
+        (min position (line-end-position))))))
+
+(defun freezeman--eslint-diagnostic (message)
+  "Return the Flymake diagnostic of the ESLint MESSAGE in this buffer."
+  (let* ((line (plist-get message :line))
+         (column (or (plist-get message :column) 1))
+         (end-line (plist-get message :endLine))
+         (end-column (plist-get message :endColumn))
+         (start (freezeman--eslint-position line column))
+         ;; ESLint's end column is the column after the last character.
+         (end (and end-line end-column
+                   (freezeman--eslint-position end-line end-column)))
+         (region (if (and end (< start end))
+                     (cons start end)
+                   (flymake-diag-region (current-buffer) line column)))
+         (severity (plist-get message :severity))
+         (type (if (eql severity 2) :error :warning))
+         (rule (plist-get message :ruleId))
+         (text (plist-get message :message))
+         (full-text (if rule (format "%s [%s]" text rule) text)))
+    (flymake-make-diagnostic (current-buffer) (car region) (cdr region)
+                             type full-text)))
 
 (provide 'freezeman)
 

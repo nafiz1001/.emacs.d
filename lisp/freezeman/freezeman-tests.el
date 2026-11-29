@@ -334,4 +334,141 @@ A relative extra file is relative to the root."
       (should-not (local-variable-p 'eglot-server-programs))
       (setq buffer-file-name nil))))
 
+(ert-deftest freezeman-tests-flymake-eslint-setup ()
+  "The backend is added only to an Eglot JavaScript buffer of a checkout."
+  (require 'js)
+  (freezeman-tests--with-checkout t
+    (let ((freezeman-project-root nil)
+          (file (file-name-concat root "frontend" "a.js")))
+      (cl-letf (((symbol-function 'eglot-managed-p) (lambda () t)))
+        ;; JavaScript file in the checkout.
+        (with-temp-buffer
+          (delay-mode-hooks (js-mode))
+          (setq buffer-file-name file)
+          (should (freezeman-flymake-eslint-setup))
+          (should (memq #'freezeman-flymake-eslint
+                        flymake-diagnostic-functions))
+          (should (local-variable-p 'flymake-diagnostic-functions))
+          (setq buffer-file-name nil))
+        ;; Python file in the checkout.
+        (with-temp-buffer
+          (setq buffer-file-name (file-name-concat root "backend" "a.py"))
+          (setq major-mode 'python-ts-mode)
+          (should-not (freezeman-flymake-eslint-setup))
+          (setq buffer-file-name nil))
+        ;; JavaScript file outside any checkout.
+        (with-temp-buffer
+          (delay-mode-hooks (js-mode))
+          (setq buffer-file-name (file-name-concat temporary-file-directory
+                                                   "a.js"))
+          (let ((default-directory temporary-file-directory))
+            (cl-letf (((symbol-function 'project-current) #'ignore))
+              (should-not (freezeman-flymake-eslint-setup))))
+          (should-not (memq #'freezeman-flymake-eslint
+                            flymake-diagnostic-functions))
+          (setq buffer-file-name nil)))
+      ;; Eglot does not manage the buffer.
+      (cl-letf (((symbol-function 'eglot-managed-p) #'ignore))
+        (with-temp-buffer
+          (delay-mode-hooks (js-mode))
+          (setq buffer-file-name file)
+          (should-not (freezeman-flymake-eslint-setup))
+          (setq buffer-file-name nil))))))
+
+(defconst freezeman-tests--eslint-output
+  (json-serialize
+   [(:filePath "/x/a.js"
+     :messages [(:ruleId "no-unused-vars" :severity 2
+                 :message "'a' is unused." :line 1 :column 7
+                 :endLine 1 :endColumn 8)
+                (:ruleId :null :severity 1
+                 :message "Parsing note." :line 2 :column 1)
+                (:ruleId :null :severity 1
+                 :message "File ignored." :fatal :false)])])
+  "JSON output of eslint_d with an error, a warning and a file message.")
+
+(defun freezeman-tests--run-eslint (lisp)
+  "Run `freezeman-flymake-eslint' with a fake eslint_d.
+The fake is Emacs in batch mode that evaluates the form LISP.  Return
+a list (COMMAND REPORT BUFFER-TEXT): the command of the real
+process, the arguments of the call of the report function, and the
+text of the checked buffer."
+  (freezeman-tests--with-checkout t
+    (let* ((freezeman-project-root nil)
+           (frontend (file-name-concat root "frontend"))
+           (file (file-name-concat frontend "src" "a.js"))
+           (emacs (expand-file-name invocation-name invocation-directory))
+           (fake (list emacs "-Q" "--batch" "--eval" (prin1-to-string lisp)))
+           (real-make-process (symbol-function 'make-process))
+           (command nil)
+           (report nil))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file (file-name-concat frontend "package.json")
+        (insert "{}\n"))
+      (with-temp-buffer
+        (insert "const a = 1;\nfoo();\n")
+        (setq buffer-file-name file)
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (setq command (plist-get args :command))
+                     (apply real-make-process
+                            (plist-put args :command fake)))))
+          (freezeman-flymake-eslint
+           (lambda (&rest args) (setq report args)))
+          (with-timeout (30 (error "No report from the fake eslint_d"))
+            (while (not report)
+              (accept-process-output nil 0.1))))
+        (let ((text (buffer-string)))
+          (setq buffer-file-name nil)
+          (list command report text root))))))
+
+(ert-deftest freezeman-tests-flymake-eslint-command ()
+  "eslint_d runs in `dev', in the directory of package.json."
+  (let* ((lisp `(progn (princ ,freezeman-tests--eslint-output)
+                       (kill-emacs 0)))
+         (run (freezeman-tests--run-eslint lisp))
+         (command (nth 0 run))
+         (root (nth 3 run))
+         (expected-root (directory-file-name (expand-file-name root)))
+         (frontend (file-name-concat expected-root "frontend"))
+         (file (file-name-concat frontend "src" "a.js")))
+    (should (equal (seq-drop command 5)
+                   (list "exec" "-T" "--workdir" frontend "dev"
+                         "eslint_d" "--stdin" "--stdin-filename" file
+                         "--format" "json")))
+    (should (equal (car command) "podman-compose"))))
+
+(ert-deftest freezeman-tests-flymake-eslint-diagnostics ()
+  "Exit status 1 with JSON gives one diagnostic per message with a line."
+  (let* ((lisp `(progn (princ ,freezeman-tests--eslint-output)
+                       (kill-emacs 1)))
+         (run (freezeman-tests--run-eslint lisp))
+         (report (nth 1 run))
+         (diagnostics (car report)))
+    (should (= (length report) 1))
+    (should (= (length diagnostics) 2))
+    (let ((error-diagnostic (nth 0 diagnostics))
+          (warning-diagnostic (nth 1 diagnostics)))
+      (should (eq (flymake-diagnostic-type error-diagnostic) :error))
+      (should (equal (flymake-diagnostic-text error-diagnostic)
+                     "'a' is unused. [no-unused-vars]"))
+      ;; Column 7 to 8 of line 1 is "a".
+      (should (= (flymake-diagnostic-beg error-diagnostic) 7))
+      (should (= (flymake-diagnostic-end error-diagnostic) 8))
+      (should (eq (flymake-diagnostic-type warning-diagnostic) :warning))
+      (should (equal (flymake-diagnostic-text warning-diagnostic)
+                     "Parsing note."))
+      ;; Line 2 starts at position 14.
+      (should (= (flymake-diagnostic-beg warning-diagnostic) 14)))))
+
+(ert-deftest freezeman-tests-flymake-eslint-failure ()
+  "Exit status 2 makes the backend panic with the stderr text."
+  (let* ((lisp '(progn (message "eslint_d: not found")
+                       (kill-emacs 2)))
+         (run (freezeman-tests--run-eslint lisp))
+         (report (nth 1 run)))
+    (should (eq (nth 0 report) :panic))
+    (should (string-match-p "(2): eslint_d: not found"
+                            (plist-get (cdr report) :explanation)))))
+
 ;;; freezeman-tests.el ends here

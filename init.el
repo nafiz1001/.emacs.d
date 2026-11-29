@@ -432,6 +432,29 @@
   ;; Canary test: test/eglot-tests.el
   (add-to-list 'eglot-stay-out-of 'imenu))
 
+;; ESLint diagnostics beside the Eglot diagnostics, as a second Flymake
+;; backend. Eglot gives a buffer only one language server. ESLint only
+;; reports: no --fix, so it does not change unrelated code.
+(use-package flymake-eslint
+  :ensure t
+  :preface
+  ;; Eglot sets the Flymake backends of the buffer before it runs
+  ;; `eglot-managed-mode-hook', so the ESLint backend stays.
+  ;; Test: test/flymake-eslint-tests.el
+  (defun my/flymake-eslint-setup ()
+    (when (and (eglot-managed-p)
+               (derived-mode-p 'js-base-mode 'typescript-ts-base-mode)
+               ;; Freezeman runs ESLint in its dev container.
+               (not (freezeman-flymake-eslint-setup)))
+      ;; eslint_d keeps ESLint loaded, so a check takes no Node start-up.
+      (let ((program (cond ((executable-find "eslint_d") "eslint_d")
+                           ((executable-find "eslint") "eslint"))))
+        (when program
+          (setq-local flymake-eslint-executable-name program)
+          (setq-local flymake-eslint-prefer-json-diagnostics t)
+          (flymake-eslint-enable)))))
+  :hook (eglot-managed-mode . my/flymake-eslint-setup))
+
 ;; DAP client in the style of Eglot. The key prefix is C-x C-a, as in gud.
 (use-package dape
   :ensure t
@@ -740,7 +763,7 @@
   :ensure nil
   :load-path "lisp/freezeman"
   :commands (freezeman-backend freezeman-frontend freezeman-shell
-             freezeman-eglot-setup)
+             freezeman-eglot-setup freezeman-flymake-eslint-setup)
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
          . freezeman-eglot-setup))
 
