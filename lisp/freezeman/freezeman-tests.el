@@ -31,13 +31,7 @@
   "Exit status of the stubbed \"podman-compose up\".")
 
 (defvar freezeman-tests--tools-status 0
-  "Exit status of the stubbed check for the language servers.")
-
-(defvar freezeman-tests--node-version "22.1.0\n"
-  "Output of the stubbed \"node -p process.versions.node\".")
-
-(defvar freezeman-tests--npm-status 0
-  "Exit status of the stubbed \"npm i\".")
+  "Exit status of the stubbed check for the tools in `dev'.")
 
 (defmacro freezeman-tests--with-checkout (marker &rest body)
   "Run BODY in a temporary git repo with a backend settings file.
@@ -61,13 +55,12 @@ Bind `root' to the directory name of the repo."
 
 (defmacro freezeman-tests--with-stubs (&rest body)
   "Run BODY with the external programs stubbed.
-`async-shell-command', `run-python' and `call-process' only record
-their calls.  `executable-find' finds every program.  The stubbed
-`call-process' prints `freezeman-tests--ps-output' for \"ps\" and
-returns `freezeman-tests--up-status' for \"up\".  For the check of the
-language servers, it returns `freezeman-tests--tools-status'.  It
-prints `freezeman-tests--node-version' for the Node version and
-returns `freezeman-tests--npm-status' for \"npm\".
+`async-shell-command', `run-python', `make-process' and
+`call-process' only record their calls.  `executable-find' finds every
+program.  The stubbed `call-process' prints
+`freezeman-tests--ps-output' for \"ps\", returns
+`freezeman-tests--up-status' for \"up\" and
+`freezeman-tests--tools-status' for the check of the tools.
 Bind `calls' to the list of (FUNCTION . ARGS) in call order, with
 `default-directory' at the call as the last element of ARGS for
 `async-shell-command' and `run-python'."
@@ -86,12 +79,11 @@ Bind `calls' to the list of (FUNCTION . ARGS) in call order, with
                    ((seq-find (lambda (arg) (string-prefix-p "command -v" arg))
                               args)
                     freezeman-tests--tools-status)
-                   ((member "process.versions.node" args)
-                    (when destination
-                      (insert freezeman-tests--node-version))
-                    0)
-                   ((member "npm" args) freezeman-tests--npm-status)
                    (t 0))))
+               ((symbol-function 'make-process)
+                (lambda (&rest args)
+                  (push (cons 'make-process args) calls)
+                  nil))
                ((symbol-function 'async-shell-command)
                 (lambda (&rest args)
                   (push (append (list 'async-shell-command) args
@@ -321,55 +313,78 @@ A relative extra file is relative to the root."
          (setq contact (freezeman-eglot-contact t)))
         (should-not (memq :initializationOptions contact))))))
 
-(defun freezeman-tests--npm-calls (calls)
-  "Return the \"npm\" calls of `call-process' in CALLS."
-  (let ((processes (freezeman-tests--calls-of 'call-process calls)))
-    (seq-filter (lambda (call) (member "npm" call)) processes)))
-
-(defun freezeman-tests--contact-calls ()
-  "Return the calls of `freezeman-eglot-contact' in a Python buffer."
-  (with-temp-buffer
-    (delay-mode-hooks (python-mode))
-    (freezeman-tests--with-stubs (freezeman-eglot-contact t))))
-
-(ert-deftest freezeman-tests-tools-present ()
-  "If the servers are on the PATH of `dev', npm does not run."
-  (let* ((freezeman-project-root "/srv/freezeman")
-         (calls (freezeman-tests--contact-calls)))
-    (should-not (freezeman-tests--npm-calls calls))))
-
-(ert-deftest freezeman-tests-tools-missing ()
-  "If a server is missing, npm installs all of them into /opt/lsp."
-  (let* ((freezeman-project-root "/srv/freezeman")
-         (freezeman-tests--tools-status 1)
-         (calls (freezeman-tests--contact-calls))
-         (npm (freezeman-tests--npm-calls calls)))
-    (should (equal npm
-                   '((call-process "podman-compose"
-                                   "-f" "/srv/freezeman/oci/compose.yaml"
-                                   "-f" "/srv/freezeman/oci/compose.dev.yaml"
-                                   "exec" "-T" "dev"
-                                   "npm" "i" "-g" "--prefix" "/opt/lsp"
-                                   "basedpyright" "typescript-language-server"
-                                   "eslint_d")))))
-  (kill-buffer "*freezeman npm install*"))
-
-(ert-deftest freezeman-tests-tools-old-node ()
-  "With Node older than 22, npm installs eslint_d 14."
-  (let* ((freezeman-project-root "/srv/freezeman")
-         (freezeman-tests--tools-status 1)
-         (freezeman-tests--node-version "20.11.0\n")
-         (calls (freezeman-tests--contact-calls))
-         (npm (car (freezeman-tests--npm-calls calls))))
-    (should (equal (car (last npm)) "eslint_d@14")))
-  (kill-buffer "*freezeman npm install*"))
-
-(ert-deftest freezeman-tests-tools-install-fails ()
+(ert-deftest freezeman-tests-eglot-contact-tools-missing ()
+  "If a tool is missing in `dev', the contact signals a `user-error'."
   (let ((freezeman-project-root "/srv/freezeman")
-        (freezeman-tests--tools-status 1)
-        (freezeman-tests--npm-status 1))
-    (should-error (freezeman-tests--contact-calls) :type 'user-error))
-  (kill-buffer "*freezeman npm install*"))
+        (freezeman-tests--tools-status 1))
+    (with-temp-buffer
+      (delay-mode-hooks (python-mode))
+      (should-error (freezeman-tests--with-stubs (freezeman-eglot-contact t))
+                    :type 'user-error))))
+
+(ert-deftest freezeman-tests-install-tools ()
+  "npm runs in `dev' as a process, and Emacs does not wait for it."
+  (let* ((freezeman-project-root "/srv/freezeman")
+         (display-buffer-alist '((".*" display-buffer-no-window)))
+         (calls (freezeman-tests--with-stubs (freezeman-install-tools)))
+         (processes (freezeman-tests--calls-of 'make-process calls))
+         (process-count (length processes))
+         (arguments (cdar processes))
+         (command (plist-get arguments :command))
+         (words (butlast command))
+         (tail (last command))
+         (script (car tail))
+         (npm-regexp (regexp-quote
+                      "npm i -g --prefix /opt/lsp basedpyright typescript-language-server")))
+    (should (= process-count 1))
+    (should (equal words
+                   '("podman-compose"
+                     "-f" "/srv/freezeman/oci/compose.yaml"
+                     "-f" "/srv/freezeman/oci/compose.dev.yaml"
+                     "exec" "-T" "dev" "sh" "-c")))
+    (should (string-match-p npm-regexp script))
+    (should (eq (plist-get arguments :sentinel)
+                #'freezeman--install-tools-sentinel)))
+  (kill-buffer "*freezeman install tools*"))
+
+(ert-deftest freezeman-tests-install-tools-script ()
+  "The script picks eslint_d 14 if Node is older than 22."
+  (skip-unless (executable-find "sh"))
+  (let* ((freezeman-project-root "/srv/freezeman")
+         (display-buffer-alist '((".*" display-buffer-no-window)))
+         (calls (freezeman-tests--with-stubs (freezeman-install-tools)))
+         (processes (freezeman-tests--calls-of 'make-process calls))
+         (arguments (cdar processes))
+         (command (plist-get arguments :command))
+         (tail (last command))
+         (script (car tail))
+         (dir (make-temp-file "freezeman-tests-install-" t))
+         (shell (executable-find "sh"))
+         ;; PATH has only the fake node and npm.
+         (path-entry (concat "PATH=" dir))
+         (process-environment (cons path-entry process-environment)))
+    (unwind-protect
+        (pcase-dolist (`(,major . ,eslint-d) '(("20" . "eslint_d@14")
+                                               ("22" . "eslint_d")))
+          ;; The fake node prints the major version.  The fake npm
+          ;; prints its arguments.
+          (let ((node (file-name-concat dir "node"))
+                (npm (file-name-concat dir "npm")))
+            (with-temp-file node
+              (insert "#!" shell "\necho " major "\n"))
+            (with-temp-file npm
+              (insert "#!" shell "\necho \"$*\"\n"))
+            (set-file-modes node #o755)
+            (set-file-modes npm #o755))
+          (with-temp-buffer
+            (call-process shell nil t nil "-c" script)
+            (let ((output (buffer-string))
+                  (expected (concat "i -g --prefix /opt/lsp basedpyright"
+                                    " typescript-language-server "
+                                    eslint-d "\n")))
+              (should (equal output expected)))))
+      (delete-directory dir t)))
+  (kill-buffer "*freezeman install tools*"))
 
 (ert-deftest freezeman-tests-eglot-setup ()
   (freezeman-tests--with-checkout t

@@ -764,7 +764,8 @@
   :ensure nil
   :load-path "lisp/freezeman"
   :commands (freezeman-backend freezeman-frontend freezeman-shell
-             freezeman-eglot-setup freezeman-flymake-eslint-setup)
+             freezeman-install-tools freezeman-eglot-setup
+             freezeman-flymake-eslint-setup)
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
          . freezeman-eglot-setup))
 

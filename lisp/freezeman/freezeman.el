@@ -13,6 +13,8 @@
 ;; - `freezeman-frontend': "npm start" in the frontend.
 ;; - `freezeman-shell': Django shell in an inferior Python buffer.
 ;; - `freezeman-eglot-setup': run the language servers through Eglot.
+;; - `freezeman-install-tools': install the language servers and
+;;   eslint_d.
 ;; - `freezeman-flymake-eslint-setup': show ESLint diagnostics
 ;;   beside the Eglot diagnostics.  ESLint only reports.  It does not
 ;;   fix the code.
@@ -31,9 +33,9 @@
 ;; images.  The servers (basedpyright-langserver and
 ;; typescript-language-server) and eslint_d must be on the PATH of
 ;; `dev'.
-;; compose.emacs.yaml adds them through a volume.  If one is missing
-;; when Eglot starts a server, `freezeman-eglot-contact' installs all
-;; of them into the volume with npm.
+;; compose.emacs.yaml adds them through a volume.  Install them with
+;; `freezeman-install-tools'.  If one is missing, `freezeman-eglot-contact'
+;; signals an error.
 ;;
 ;; The commands find the checkout as follows:
 ;; 1. If `freezeman-project-root' is set, they use it.
@@ -45,7 +47,8 @@
 ;;   (use-package freezeman
 ;;     :load-path "path/to/freezeman"
 ;;     :commands (freezeman-backend freezeman-frontend freezeman-shell
-;;                freezeman-eglot-setup freezeman-flymake-eslint-setup)
+;;                freezeman-install-tools freezeman-eglot-setup
+;;                freezeman-flymake-eslint-setup)
 ;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
 ;;             . freezeman-eglot-setup)
 ;;            (eglot-managed-mode . freezeman-flymake-eslint-setup))
@@ -179,44 +182,6 @@ The files are oci/compose.yaml, oci/compose.dev.yaml and the files of
           (user-error "podman-compose up failed.  See the buffer %s"
                       (buffer-name buffer)))))))
 
-;; lisp/freezeman/freezeman-tests.el tests this function.
-(defun freezeman--ensure-tools (root)
-  "Install the language servers and eslint_d in `dev' of ROOT if one is missing.
-npm installs all of them into the volume of compose.emacs.yaml."
-  (let* ((compose-args (freezeman--compose-args root))
-         (exec-args (append compose-args (list "exec" "-T" "dev")))
-         (check-script (concat "command -v basedpyright-langserver"
-                               " && command -v typescript-language-server"
-                               " && command -v eslint_d"))
-         (check-args (append exec-args (list "sh" "-c" check-script)))
-         (check-status (apply #'call-process "podman-compose" nil nil nil
-                              check-args)))
-    (unless (eql check-status 0)
-      (let* ((version-args (append exec-args
-                                   (list "node" "-p" "process.versions.node")))
-             (version (with-temp-buffer
-                        (apply #'call-process "podman-compose" nil '(t nil) nil
-                               version-args)
-                        (buffer-string)))
-             (node-major (string-to-number version))
-             ;; eslint_d 15 needs Node 22 or later.
-             (eslint-d (if (< node-major 22) "eslint_d@14" "eslint_d"))
-             (install-args (append exec-args
-                                   (list "npm" "i" "-g" "--prefix" "/opt/lsp"
-                                         "basedpyright"
-                                         "typescript-language-server"
-                                         eslint-d)))
-             (buffer (get-buffer-create "*freezeman npm install*")))
-        (message "Installing the Freezeman language servers in dev...")
-        (let ((status (with-current-buffer buffer
-                        (erase-buffer)
-                        (apply #'call-process "podman-compose" nil t nil
-                               install-args))))
-          (unless (eql status 0)
-            (display-buffer buffer)
-            (user-error "npm install failed.  See the buffer %s"
-                        (buffer-name buffer))))))))
-
 (defun freezeman--dev-words (root &rest args)
   "Return the words of a command that runs ARGS in `dev' of ROOT."
   (let ((compose-args (freezeman--compose-args root)))
@@ -305,6 +270,69 @@ To restart the shell, kill its buffer and run this command again.
         (setq-local temporary-file-directory
                     (file-name-as-directory temp-directory))))))
 
+;; lisp/freezeman/freezeman-tests.el tests the tool functions.
+
+;;;###autoload
+(defun freezeman-install-tools ()
+  "Install the language servers and eslint_d into `dev' with npm.
+npm installs them into the volume of compose.emacs.yaml, so they stay
+after the container is created again.  The output is in the buffer
+*freezeman install tools*.  Emacs does not wait for npm."
+  (interactive)
+  (let* ((root (freezeman--root))
+         (default-directory root)
+         (compose-args (freezeman--compose-args root))
+         (script "# eslint_d 15 needs Node 22 or later.
+major=$(node -p 'process.versions.node.split(\".\")[0]')
+if [ \"$major\" -lt 22 ] 2>/dev/null; then
+  eslint_d=eslint_d@14
+else
+  eslint_d=eslint_d
+fi
+exec npm i -g --prefix /opt/lsp basedpyright typescript-language-server \\
+  \"$eslint_d\"")
+         ;; A list of words, not a shell command, so that no shell of
+         ;; the host reads the script.  sh runs in the Linux container.
+         (command (append (list "podman-compose") compose-args
+                          (list "exec" "-T" "dev" "sh" "-c" script)))
+         (buffer (get-buffer-create "*freezeman install tools*")))
+    (freezeman--ensure-dev root)
+    (with-current-buffer buffer
+      (erase-buffer))
+    (display-buffer buffer)
+    (message "Installing the Freezeman language servers in dev...")
+    (make-process :name "freezeman-install-tools"
+                  :buffer buffer
+                  :command command
+                  :connection-type 'pipe
+                  :sentinel #'freezeman--install-tools-sentinel)))
+
+(defun freezeman--install-tools-sentinel (process _event)
+  "Report the end of the npm PROCESS of `freezeman-install-tools'."
+  (let ((state (process-status process)))
+    (when (memq state '(exit signal))
+      (let* ((status (process-exit-status process))
+             (buffer (process-buffer process))
+             (name (buffer-name buffer)))
+        (if (and (eq state 'exit) (eql status 0))
+            (message "Freezeman language servers installed.  Start Eglot again")
+          (message "Installing the Freezeman language servers failed.  See the buffer %s"
+                   name))))))
+
+(defun freezeman--check-tools (root)
+  "Signal a `user-error' if a tool is missing in `dev' of ROOT.
+The tools are the language servers and eslint_d."
+  (let* ((compose-args (freezeman--compose-args root))
+         (script (concat "command -v basedpyright-langserver"
+                         " && command -v typescript-language-server"
+                         " && command -v eslint_d"))
+         (check-args (append compose-args
+                             (list "exec" "-T" "dev" "sh" "-c" script)))
+         (status (apply #'call-process "podman-compose" nil nil nil
+                        check-args)))
+    (unless (eql status 0)
+      (user-error "Language servers are missing in the Freezeman dev container.  Run M-x freezeman-install-tools"))))
+
 ;; lisp/freezeman/freezeman-tests.el tests the Eglot functions.
 ;;;###autoload
 (defun freezeman-eglot-contact (&optional _interactive)
@@ -321,7 +349,7 @@ Start `dev' first if it does not run."
          (command (append (list "podman-compose") compose-args
                           (list "exec" "-T" "dev" server "--stdio"))))
     (freezeman--ensure-dev root)
-    (freezeman--ensure-tools root)
+    (freezeman--check-tools root)
     (if (or python (not freezeman-tsserver-path))
         command
       (let* ((path (expand-file-name freezeman-tsserver-path root))
