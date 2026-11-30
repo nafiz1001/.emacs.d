@@ -9,7 +9,8 @@
 #
 #   podman-compose -f compose.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml up -d
 #
-# Install the servers once:
+# freezeman.el installs the servers when Eglot starts a server and one is missing. To install
+# them from a terminal:
 #
 #   podman-compose -f compose.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml \
 #     exec dev npm i -g --prefix /opt/lsp basedpyright typescript-language-server eslint_d
