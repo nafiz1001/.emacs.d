@@ -309,6 +309,7 @@
   :config
   (add-to-list 'project-switch-commands '(magit-project-status "Magit" ?m) t)
   (define-key project-prefix-map "m" #'magit-project-status)
+  (add-to-list 'project-switch-commands '(project-shell "Shell" ?s) t)
   ;; project-buffers expands the default-directory of every buffer.  For
   ;; a stale TRAMP buffer, such as one for "/podman::", TRAMP opens a
   ;; new connection, which fails if the host does not exist.  With
