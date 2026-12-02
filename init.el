@@ -769,6 +769,13 @@
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
          . freezeman-eglot-setup))
 
+;; Transient menu for podman and podman-compose on the Freezeman stack
+;; (lisp/freezeman-podman).
+(use-package freezeman-podman
+  :ensure nil
+  :load-path "lisp/freezeman-podman"
+  :commands (freezeman-podman freezeman-podman-events-buffer))
+
 ;;; Late Init
 
 ;; Loads the direnv environment per buffer.
