@@ -108,7 +108,7 @@ empty."
            (progn ,@body
                   (setq calls (nreverse calls)))
          (dolist (process (process-list))
-           (when (string-match-p "\\`freezeman-\\(?:tests-process\\|podman-stderr\\)"
+           (when (string-match-p "\\`\\(?:freezeman-tests-process\\|podman-runner-stderr\\)"
                                  (process-name process))
              (delete-process process)))))
      calls))
@@ -588,12 +588,12 @@ text of the checked buffer."
 (defun freezeman-podman-tests--kill-events-buffers ()
   "Kill the events buffers that the tests made."
   (dolist (buffer (buffer-list))
-    (when (string-prefix-p "*freezeman-podman events: " (buffer-name buffer))
+    (when (string-prefix-p "*podman-runner events: " (buffer-name buffer))
       (kill-buffer buffer))))
 
 (defun freezeman-podman-tests--events-text (name)
   "Return the text of the events buffer for the checkout directory NAME."
-  (let* ((buffer-name (format "*freezeman-podman events: %s*" name))
+  (let* ((buffer-name (format "*podman-runner events: %s*" name))
          (buffer (get-buffer buffer-name)))
     (should buffer)
     (with-current-buffer buffer
@@ -663,29 +663,13 @@ their command."
            (command (cadr (memq :command words))))
       (should (eq command expected)))))
 
-(ert-deftest freezeman-tests-dev-container ()
-  "The name comes from the labels of the project and of `dev'."
-  (let* ((freezeman-project-root "/srv/freezeman")
-         (freezeman-tests--ps-output "freezeman_dev_1\n")
-         (name nil)
-         (calls (freezeman-tests--with-stubs
-                 (setq name (freezeman--dev-container "/srv/freezeman/"))))
-         (ps (car (freezeman-tests--calls-of 'call-process calls))))
-    (should (equal name "freezeman_dev_1"))
-    (should (member "label=io.podman.compose.project=freezeman" ps))
-    (should (member "label=com.docker.compose.service=dev" ps)))
-  (let ((freezeman-tests--ps-output ""))
-    (should-error (freezeman-tests--with-stubs
-                   (freezeman--dev-container "/srv/freezeman/"))
-                  :type 'user-error)))
-
 (ert-deftest freezeman-tests-dev-shell ()
   "The shell runs bash in the root of the checkout in `dev'."
   (let ((freezeman-project-root "/srv/freezeman")
         (shell-calls nil))
     (unwind-protect
-        (cl-letf (((symbol-function 'freezeman--dev-container)
-                   (lambda (_root) "freezeman_dev_1"))
+        (cl-letf (((symbol-function 'podman-runner-service-container)
+                   (lambda (_root _project _service) "freezeman_dev_1"))
                   ((symbol-function 'shell)
                    (lambda (buffer program)
                      (let ((directory (buffer-local-value 'default-directory
@@ -798,6 +782,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                                        "-h" "127.0.0.1" "-U" "postgres"
                                        "-d" "fms"))))
       (should (= (plist-get (nth 3 steps) :retry) 60))
+      (should (= (plist-get (nth 3 steps) :retry-delay) 2))
       (should (equal (plist-get (nth 4 steps) :stdin-file) "/b/prod.pgsql.gz"))
       (should (equal (butlast (nth 4 words) 1)
                      (append compose '("exec" "-T" "db" "sh" "-c"))))
@@ -843,22 +828,6 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                "^podman-compose -f /srv/free\\\\ man/oci/compose.base.yaml .* up -d db$"
                text)))))
 
-(ert-deftest freezeman-podman-tests-events-two-checkouts ()
-  (freezeman-podman-tests--dry
-    (let ((freezeman-project-root "/srv/a/"))
-      (freezeman-podman-images))
-    (let ((freezeman-project-root "/srv/b/"))
-      (freezeman-podman-volumes))
-    (let ((a (freezeman-podman-tests--events-text "a"))
-          (b (freezeman-podman-tests--events-text "b")))
-      (should (string-match-p "podman images" a))
-      (should-not (string-match-p "volume" a))
-      (should (string-match-p "podman volume ls" b))
-      (should-not (string-match-p "images" b)))
-    (with-current-buffer "*freezeman-podman events: a*"
-      (should (derived-mode-p 'freezeman-podman-events-mode))
-      (should buffer-read-only))))
-
 (ert-deftest freezeman-podman-tests-events-restore-steps ()
   "A dry run of the restore logs each step."
   (freezeman-podman-tests--dry
@@ -868,55 +837,6 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
       (should (= (length entries) 8))
       (should (string-match-p "restore step 1/8" text))
       (should (string-match-p "restore step 8/8" text)))))
-
-(ert-deftest freezeman-podman-tests-stderr-filter ()
-  "The filter logs the standard error and shows it in the command buffer."
-  (freezeman-podman-tests--dry
-    (let* ((command-buffer (generate-new-buffer " *fp-test-command*"))
-           (target (make-pipe-process :name "fp-test-target"
-                                      :buffer command-buffer :noquery t))
-           (stderr (make-pipe-process :name "fp-test-stderr" :noquery t)))
-      (unwind-protect
-          (progn
-            (with-current-buffer command-buffer
-              (comint-mode)
-              (set-marker (process-mark target) (point-max)))
-            (process-put stderr 'freezeman-podman-root "/srv/freezeman/")
-            (process-put stderr 'freezeman-podman-short "podman-compose up -d x")
-            (process-put stderr 'freezeman-podman-target target)
-            (freezeman-podman--stderr-filter stderr "no such service: x\n")
-            (let ((events (freezeman-podman-tests--events-text "freezeman"))
-                  (shown (with-current-buffer command-buffer (buffer-string))))
-              (should (string-match-p
-                       "^\\[stderr\\] [0-9:.]+ podman-compose up -d x\nno such service: x\n"
-                       events))
-              (should (string-match-p "no such service: x" shown))))
-        (delete-process stderr)
-        (delete-process target)
-        (kill-buffer command-buffer)))))
-
-(ert-deftest freezeman-podman-tests-sync-stderr ()
-  "A lookup logs its standard error and deletes the temporary file."
-  (freezeman-podman-tests--dry
-    (let ((calls (cons nil nil)))
-      (freezeman-podman-tests--with-ps '("a_db_1") "Error: boom\n" calls
-        (should (equal (freezeman-podman--project-containers "/srv/freezeman/")
-                       '("a_db_1")))
-        (should-not (file-exists-p (car calls)))
-        (let ((events (freezeman-podman-tests--events-text "freezeman")))
-          (should (string-match-p "^\\[sync\\] [0-9:.]+ podman ps .*(exit 0)\na_db_1\n"
-                                  events))
-          (should (string-match-p "^\\[stderr\\] [0-9:.]+ podman ps .*\nError: boom\n"
-                                  events)))))))
-
-(ert-deftest freezeman-podman-tests-sync-no-stderr ()
-  "An empty standard error makes no [stderr] entry."
-  (freezeman-podman-tests--dry
-    (let ((calls (cons nil nil)))
-      (freezeman-podman-tests--with-ps '("a_db_1") "" calls
-        (freezeman-podman--project-containers "/srv/freezeman/")
-        (let ((events (freezeman-podman-tests--events-text "freezeman")))
-          (should-not (string-match-p "\\[stderr\\]" events)))))))
 
 ;;;; Podman utilities in the commands of freezeman
 
@@ -964,108 +884,5 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                               events))
       (should (string-match-p "Output in \\*freezeman install tools\\*" events))))
   (kill-buffer "*freezeman install tools*"))
-
-(ert-deftest freezeman-tests-finish-quiet ()
-  "A quiet process gets no status line in its buffer."
-  (skip-unless (executable-find "sh"))
-  (freezeman-podman-tests--dry
-    (dolist (quiet '(t nil))
-      (let* ((buffer (generate-new-buffer " *freezeman-tests-finish*"))
-             (process (freezeman-podman--spawn
-                       "/srv/freezeman/" '("sh" "-c" "exit 0") buffer
-                       :type 'pipe :filter nil :quiet quiet
-                       ;; Without a sentinel, Emacs adds its own line.
-                       :sentinel #'ignore)))
-        (unwind-protect
-            (progn
-              (while (process-live-p process)
-                (accept-process-output process 0.1))
-              (should (eql (freezeman-podman--finish process) 0))
-              (with-current-buffer buffer
-                (if quiet
-                    (should (string-empty-p (buffer-string)))
-                  (should (string-match-p "Process finished"
-                                          (buffer-string))))))
-          (kill-buffer buffer))))))
-
-(ert-deftest freezeman-tests-finish-quiet-log ()
-  "A quiet process is logged only if it exits with a status other than 0 or 1."
-  (skip-unless (executable-find "sh"))
-  (pcase-dolist (`(,code . ,logged) '((0 . nil) (1 . nil) (2 . t)))
-    (freezeman-podman-tests--dry
-      (let* ((buffer (generate-new-buffer " *freezeman-tests-finish*"))
-             (script (format "exit %d" code))
-             (process (freezeman-podman--spawn
-                       "/srv/freezeman/" (list "sh" "-c" script) buffer
-                       :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
-        (unwind-protect
-            (progn
-              (while (process-live-p process)
-                (accept-process-output process 0.1))
-              (freezeman-podman--finish process)
-              ;; With no entry, the events buffer does not exist.
-              (if logged
-                  (let ((events (freezeman-podman-tests--events-text "freezeman"))
-                        (entry (format "^\\[exit %d\\] " code)))
-                    (should (string-match-p entry events)))
-                (should-not (get-buffer "*freezeman-podman events: freezeman*"))))
-          (kill-buffer buffer))))))
-
-(ert-deftest freezeman-tests-send-chunk ()
-  "The backup goes to the process in chunks, then the standard input closes."
-  (let* ((file (make-temp-file "freezeman-tests-backup"))
-         (freezeman-podman--chunk-size 4)
-         (sent nil)
-         (eof 0)
-         (timers nil))
-    (unwind-protect
-        (progn
-          (with-temp-file file
-            (set-buffer-multibyte nil)
-            (insert "abcdefghij"))
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
-                    ((symbol-function 'process-send-string)
-                     (lambda (_p string) (push string sent)))
-                    ((symbol-function 'process-send-eof)
-                     (lambda (_p) (setq eof (1+ eof))))
-                    ;; Run the timers in order, with no wait.
-                    ((symbol-function 'run-at-time)
-                     (lambda (_time _repeat function &rest args)
-                       (setq timers (append timers (list (cons function args)))))))
-            (freezeman-podman--send-chunk 'process file 0)
-            (while timers
-              (let ((timer (pop timers)))
-                (apply (car timer) (cdr timer)))))
-          (should (equal (nreverse sent) '("abcd" "efgh" "ij")))
-          (should (= eof 1)))
-      (delete-file file))))
-
-(ert-deftest freezeman-tests-stderr-buffer ()
-  "With a stderr buffer, the filter adds the text there and not to the command buffer."
-  (freezeman-podman-tests--dry
-    (let* ((stderr-buffer (generate-new-buffer " *freezeman-tests-stderr*"))
-           (command-buffer (generate-new-buffer " *freezeman-tests-command*"))
-           (target (make-pipe-process :name "freezeman-tests-target"
-                                      :buffer command-buffer :noquery t))
-           (stderr (make-pipe-process :name "freezeman-tests-stderr"
-                                      :noquery t)))
-      (unwind-protect
-          (progn
-            (process-put stderr 'freezeman-podman-root "/srv/freezeman/")
-            (process-put stderr 'freezeman-podman-short "eslint_d")
-            (process-put stderr 'freezeman-podman-target target)
-            (process-put stderr 'freezeman-podman-stderr-buffer stderr-buffer)
-            (freezeman-podman--stderr-filter stderr "bad config\n")
-            (should (equal (with-current-buffer stderr-buffer (buffer-string))
-                           "bad config\n"))
-            (should (string-empty-p
-                     (with-current-buffer command-buffer (buffer-string))))
-            (let ((events (freezeman-podman-tests--events-text "freezeman")))
-              (should (string-match-p "^\\[stderr\\] [0-9:.]+ eslint_d\nbad config\n"
-                                      events))))
-        (delete-process stderr)
-        (delete-process target)
-        (kill-buffer stderr-buffer)
-        (kill-buffer command-buffer)))))
 
 ;;; freezeman-tests.el ends here

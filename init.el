@@ -761,10 +761,11 @@
 ;; Commands to run the Freezeman backend, frontend and shell, and the
 ;; Eglot servers, in the dev container of the checkout, and its podman
 ;; commands (lisp/freezeman).  M-x freezeman opens a transient menu of
-;; them.
+;; them.  freezeman requires podman-runner (lisp/podman-runner), the
+;; engine that runs the podman commands, so the load path has both.
 (use-package freezeman
   :ensure nil
-  :load-path "lisp/freezeman"
+  :load-path ("lisp/podman-runner" "lisp/freezeman")
   :commands (freezeman)
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
          . freezeman-eglot-setup))

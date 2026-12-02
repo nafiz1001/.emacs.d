@@ -42,14 +42,20 @@
        (files (append unit-files package-files))
        ;; The same Emacs binary that runs this script.
        (emacs (expand-file-name invocation-name invocation-directory))
+       ;; Every package directory is on the load path, because a package
+       ;; can require another package of lisp/.
+       (package-dirs (file-expand-wildcards "lisp/*/"))
+       (package-options (mapcan (lambda (dir) (list "-L" dir)) package-dirs))
        (failed nil))
   (dolist (file files)
     (message "==> %s" file)
     (let* ((file-dir (file-name-directory file))
            ;; -L adds the directory of the file, so a package test can
            ;; require its package.
-           (command (list emacs "-Q" "--batch" "-L" file-dir "-l" file
-                          "-f" "ert-run-tests-batch-and-exit"))
+           (command (append (list emacs "-Q" "--batch" "-L" file-dir)
+                            package-options
+                            (list "-l" file
+                                  "-f" "ert-run-tests-batch-and-exit")))
            ;; With :stderr nil, stderr goes to the filter too.
            (process (make-process :name "run-tests"
                                   :command command
