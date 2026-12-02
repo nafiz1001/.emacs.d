@@ -644,6 +644,22 @@ text of the checked buffer."
     (freezeman-podman-toggle-stack)
     (should (eq freezeman-podman-stack 'dev))))
 
+(ert-deftest freezeman-tests-menu ()
+  "Each key of `freezeman' runs its command."
+  (dolist (case '(("r" . freezeman-manage-runserver)
+                  ("n" . freezeman-npm-start)
+                  ("s" . freezeman-manage-shell)
+                  ("i" . freezeman-install-tools)
+                  ("p" . freezeman-podman)
+                  ("E" . freezeman-podman-events-buffer)))
+    ;; The layout format changes between transient versions: a list or
+    ;; a vector, with the properties at different places.
+    (let* ((suffix (transient-get-suffix 'freezeman (car case)))
+           (spec (if (vectorp suffix) (append suffix nil) suffix))
+           (words (flatten-tree spec))
+           (command (cadr (memq :command words))))
+      (should (eq command (cdr case))))))
+
 (ert-deftest freezeman-podman-tests-compose-commands ()
   (freezeman-podman-tests--dry
     (should (equal (freezeman-podman-down)

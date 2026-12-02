@@ -7,7 +7,8 @@
 ;;; Commentary:
 
 ;; Commands to run the parts of a Freezeman checkout
-;; (https://github.com/c3g/freezeman) from Emacs:
+;; (https://github.com/c3g/freezeman) from Emacs.  `freezeman' opens a
+;; transient menu of the commands below, but the hook functions:
 ;;
 ;; - `freezeman-manage-runserver': Django development server
 ;;   ("python manage.py runserver").
@@ -20,9 +21,10 @@
 ;;   beside the Eglot diagnostics.  ESLint only reports.  It does not
 ;;   fix the code.
 ;; - `freezeman-podman': a transient menu for the podman and
-;;   podman-compose commands of the container stack (see below).
+;;   podman-compose commands of the container stack (see below).  p in
+;;   `freezeman' opens it.
 ;;
-;; All of them, but the menu, run in the `dev' container of
+;; All of them, but the menus, run in the `dev' container of
 ;; oci/compose.dev.yaml (see oci/DEVELOPMENT.md of the checkout).  They
 ;; use "podman-compose exec" with oci/compose.base.yaml,
 ;; oci/compose.dev.yaml and the files of `freezeman-compose-extra-files'
@@ -50,7 +52,7 @@
 ;;
 ;; The commands and flags of `freezeman-podman' are the ones that
 ;; oci/README.md, oci/DEVELOPMENT.md and DEPLOYMENT.md of the checkout
-;; use.  `freezeman-podman' opens the main menu:
+;; use.  p in `freezeman', or M-x `freezeman-podman', opens it:
 ;;
 ;; - s: switch the stack between dev (default) and prod.  The dev stack
 ;;   uses oci/compose.base.yaml, oci/compose.dev.yaml and the files of
@@ -98,10 +100,7 @@
 ;;
 ;;   (use-package freezeman
 ;;     :load-path "path/to/freezeman"
-;;     :commands (freezeman-manage-runserver freezeman-npm-start
-;;                freezeman-manage-shell freezeman-install-tools freezeman-eglot-setup
-;;                freezeman-flymake-eslint-setup
-;;                freezeman-podman freezeman-podman-events-buffer)
+;;     :commands (freezeman)
 ;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
 ;;             . freezeman-eglot-setup)
 ;;            (eglot-managed-mode . freezeman-flymake-eslint-setup))
@@ -1395,6 +1394,21 @@ the application its development settings after it."
     ("L" "Colored logs..." freezeman-podman-color-logs-menu)]
    ["Other"
     ("R" "Restore a database..." freezeman-podman-restore-menu)
+    ("E" "Events buffer" freezeman-podman-events-buffer)]])
+
+;; lisp/freezeman/freezeman-tests.el tests this menu.
+;; Events buffer is also here, because the buffer logs the commands of
+;; both menus.
+;;;###autoload (autoload 'freezeman "freezeman" nil t)
+(transient-define-prefix freezeman ()
+  "Menu of the Freezeman commands."
+  [["Run in dev"
+    ("r" "Django server (manage.py runserver)" freezeman-manage-runserver)
+    ("n" "Frontend (npm start)" freezeman-npm-start)
+    ("s" "Django shell (manage.py shell)" freezeman-manage-shell)]
+   ["Tools"
+    ("i" "Install the language servers" freezeman-install-tools)
+    ("p" "Podman..." freezeman-podman)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])
 
 (provide 'freezeman)
