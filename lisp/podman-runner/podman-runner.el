@@ -205,10 +205,11 @@ return the stopped containers."
     (car names)))
 
 (defun podman-runner-ensure-service (root compose-args service)
-  "Start the container of SERVICE in ROOT if it does not run.
-COMPOSE-ARGS are the \"-f FILE\" arguments of podman-compose.  The
-output of \"up\" shows in the events buffer while it runs.  Emacs waits
-for \"up\" to end."
+  "Start the stack in ROOT if the container of SERVICE does not run.
+COMPOSE-ARGS are the \"-f FILE\" arguments of podman-compose.  \"up\"
+starts all the services with no inactive profile, and builds their
+missing images.  The output of \"up\" shows in the events buffer while
+it runs.  Emacs waits for \"up\" to end."
   (let* (;; podman-compose ps has no --filter option.  It lists the
          ;; containers of the project, also the stopped ones.  The
          ;; labels are one comma-separated string.
@@ -223,8 +224,11 @@ for \"up\" to end."
     (unless (string-match-p running-regexp ps-output)
       (message "Starting the %s container..." service)
       (let* (;; Without --no-recreate, up recreates the containers whose
-             ;; configuration changed.
-             (up-tail (list "up" "-d" "--no-recreate" service))
+             ;; configuration changed.  No service name: in podman-compose
+             ;; 1.5.0, "up SERVICE" builds only the image of SERVICE, not
+             ;; the images of its dependencies.  A bare "up" builds each
+             ;; missing image of the services with no inactive profile.
+             (up-tail (list "up" "-d" "--no-recreate"))
              (up-words (append '("podman-compose") compose-args up-tail))
              (program (car up-words))
              (args (cdr up-words))

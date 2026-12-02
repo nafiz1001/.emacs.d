@@ -29,8 +29,9 @@
 ;; use "podman-compose exec" with oci/compose.base.yaml,
 ;; oci/compose.dev.yaml and the files of `freezeman-compose-extra-files'
 ;; (default compose.emacs.yaml next to this file).  If `dev' does not
-;; run, they start it first with "podman-compose up -d --no-recreate
-;; dev".  If it runs, they reuse it.
+;; run, they start the stack first with "podman-compose up -d
+;; --no-recreate".  This also starts `db' and builds the missing images
+;; of `dev' and `db'.  If `dev' runs, they reuse it.
 ;;
 ;; Eglot sends host file names to the servers.  So the container must
 ;; mount the checkout at its host path: set CONTAINER_FMS_ROOT in

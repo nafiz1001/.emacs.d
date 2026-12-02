@@ -141,8 +141,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                        0)))
             (podman-runner-ensure-service "/srv/x/" compose "web"))
           (if (cdr case)
-              (should (equal (last up-args 4)
-                             '("up" "-d" "--no-recreate" "web")))
+              (progn
+                (should (equal (last up-args 3) '("up" "-d" "--no-recreate")))
+                (should-not (member "web" up-args)))
             (should-not up-args)))))
     (podman-runner-tests--with-events
       (cl-letf (((symbol-function 'executable-find) #'identity)
@@ -177,9 +178,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
           (should (buffer-local-value 'window-point-insertion-type events)))
         (let ((text (podman-runner-tests--events-text "x")))
           (should (string-match-p
-                   (concat "^\\[start\\] [0-9:.]+ .* up -d --no-recreate web\n"
+                   (concat "^\\[start\\] [0-9:.]+ .* up -d --no-recreate\n"
                            "line 1\nline 2\n"
-                           "\\[sync\\] [0-9:.]+ .* up -d --no-recreate web (exit 0)$")
+                           "\\[sync\\] [0-9:.]+ .* up -d --no-recreate (exit 0)$")
                    text)))))))
 
 (ert-deftest podman-runner-tests-events-entry-format ()

@@ -264,8 +264,8 @@ A relative extra file is relative to the root."
              (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
              (processes (freezeman-tests--calls-of 'call-process calls))
              (up (nth 1 processes))
-             (up-tail (last up 4)))
-        (should (equal up-tail '("up" "-d" "--no-recreate" "dev")))
+             (up-tail (last up 3)))
+        (should (equal up-tail '("up" "-d" "--no-recreate")))
         ;; "up" runs before the server starts.
         (should (eq (caar (last calls)) 'async-shell-command))))))
 
@@ -278,7 +278,7 @@ A relative extra file is relative to the root."
                     :type 'user-error))
     ;; The events buffer has the failed "up".
     (let ((events (freezeman-podman-tests--events-text "freezeman")))
-      (should (string-match-p "^\\[sync\\] [0-9:.]+ .* up -d --no-recreate dev (exit 1)$"
+      (should (string-match-p "^\\[sync\\] [0-9:.]+ .* up -d --no-recreate (exit 1)$"
                               events)))))
 
 (ert-deftest freezeman-tests-no-podman-compose ()
@@ -848,7 +848,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (let ((events (freezeman-podman-tests--events-text "freezeman")))
       (should (string-match-p "^\\[sync\\] [0-9:.]+ .* ps --format .*(exit 0)$"
                               events))
-      (should (string-match-p "^\\[sync\\] [0-9:.]+ .* up -d --no-recreate dev (exit 0)$"
+      (should (string-match-p "^\\[sync\\] [0-9:.]+ .* up -d --no-recreate (exit 0)$"
                               events)))))
 
 (ert-deftest freezeman-tests-check-tools-logs ()
