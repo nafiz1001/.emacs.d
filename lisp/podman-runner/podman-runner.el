@@ -91,7 +91,10 @@
 
 (define-derived-mode podman-runner-events-mode special-mode
   "Podman-Runner-Events"
-  "Mode of the events buffer of podman-runner.")
+  "Mode of the events buffer of podman-runner."
+  ;; `podman-runner-ensure-service' streams output with `call-process'.
+  ;; A window with its point at the end then follows that output.
+  (setq-local window-point-insertion-type t))
 
 (defun podman-runner-events-buffer (root)
   "Return the events buffer of the directory ROOT.  Make it if necessary."
@@ -203,7 +206,9 @@ return the stopped containers."
 
 (defun podman-runner-ensure-service (root compose-args service)
   "Start the container of SERVICE in ROOT if it does not run.
-COMPOSE-ARGS are the \"-f FILE\" arguments of podman-compose."
+COMPOSE-ARGS are the \"-f FILE\" arguments of podman-compose.  The
+output of \"up\" shows in the events buffer while it runs.  Emacs waits
+for \"up\" to end."
   (let* (;; podman-compose ps has no --filter option.  It lists the
          ;; containers of the project, also the stopped ones.  The
          ;; labels are one comma-separated string.
@@ -221,11 +226,32 @@ COMPOSE-ARGS are the \"-f FILE\" arguments of podman-compose."
              ;; configuration changed.
              (up-tail (list "up" "-d" "--no-recreate" service))
              (up-words (append '("podman-compose") compose-args up-tail))
-             (up-result (podman-runner-call root up-words))
-             (status (car up-result)))
+             (program (car up-words))
+             (args (cdr up-words))
+             (short (podman-runner--short-command up-words))
+             (events (podman-runner-events-buffer root))
+             (window (display-buffer events))
+             status)
+        (when window
+          (let ((end (with-current-buffer events (point-max))))
+            (set-window-point window end)))
+        (podman-runner-log root "start" short)
+        ;; lisp/podman-runner/podman-runner-tests.el tests the live output.
+        ;; Not `podman-runner-call': it shows the output only after the
+        ;; end, and "up" can take minutes.  With DISPLAY, `call-process'
+        ;; redisplays each time it inserts output.
+        (with-current-buffer events
+          (let ((inhibit-read-only t)
+                (default-directory root))
+            (save-excursion
+              (goto-char (point-max))
+              (setq status (apply #'call-process program nil events t args))
+              (goto-char (point-max))
+              (unless (bolp)
+                (insert "\n")))))
+        (let ((headline (format "%s (exit %s)" short status)))
+          (podman-runner-log root "sync" headline))
         (unless (eql status 0)
-          (let ((events (podman-runner-events-buffer root)))
-            (display-buffer events))
           (user-error "podman-compose up failed.  See the events buffer"))))))
 
 ;;;; Runner

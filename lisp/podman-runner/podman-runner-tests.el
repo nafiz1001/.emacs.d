@@ -152,6 +152,36 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
         (should-error (podman-runner-ensure-service "/srv/x/" compose "web")
                       :type 'user-error)))))
 
+(ert-deftest podman-runner-tests-ensure-service-shows-up ()
+  "The output of \"up\" goes to the events buffer while \"up\" runs."
+  (let ((compose '("-f" "/srv/x/c.yaml"))
+        (display-buffer-alist '((".*" display-buffer-no-window))))
+    (podman-runner-tests--with-events
+      (let ((up-destination nil)
+            (up-display nil)
+            (up-directory nil))
+        (cl-letf (((symbol-function 'executable-find) #'identity)
+                  ((symbol-function 'call-process)
+                   (lambda (_program _infile destination display &rest args)
+                     (when (member "up" args)
+                       (setq up-destination destination)
+                       (setq up-display display)
+                       (setq up-directory default-directory)
+                       (insert "line 1\nline 2"))
+                     0)))
+          (podman-runner-ensure-service "/srv/x/" compose "web"))
+        (let ((events (get-buffer "*podman-runner events: x*")))
+          (should (eq up-destination events))
+          (should up-display)
+          (should (equal up-directory "/srv/x/"))
+          (should (buffer-local-value 'window-point-insertion-type events)))
+        (let ((text (podman-runner-tests--events-text "x")))
+          (should (string-match-p
+                   (concat "^\\[start\\] [0-9:.]+ .* up -d --no-recreate web\n"
+                           "line 1\nline 2\n"
+                           "\\[sync\\] [0-9:.]+ .* up -d --no-recreate web (exit 0)$")
+                   text)))))))
+
 (ert-deftest podman-runner-tests-events-entry-format ()
   "Two dry runs make two entries with the quoted commands."
   (podman-runner-tests--with-events
