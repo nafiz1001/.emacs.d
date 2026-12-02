@@ -9,7 +9,7 @@
 ;; runserver on port 8000.  Run from the root of the Emacs
 ;; configuration, outside any sandbox:
 ;;
-;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
+;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
 
 ;;; Code:
 

@@ -338,10 +338,10 @@ error is complete."
          (word (if signaled "signal" "exit"))
          (kind (format "%s %d" word code))
          (line (format "\nProcess finished: %s [%s]\n" short kind))
-         ;; ESLint, the only quiet process of Freezeman, exits with 1 if
-         ;; it finds errors in the code.  A new Flymake check kills the
-         ;; earlier process with a signal.  Each check runs ESLint, so
-         ;; these normal ends would fill the events buffer.
+         ;; A quiet process is for a check that runs often, such as a
+         ;; linter.  A linter exits with 1 if it finds errors in the
+         ;; code, and a new check kills the earlier process with a
+         ;; signal.  These normal ends would fill the events buffer.
          (failed (and (not signaled) (not (memq code '(0 1))))))
     ;; The pipe of the standard error is read apart from the process.
     ;; PROCESS has ended, so its standard error is already in the pipe.

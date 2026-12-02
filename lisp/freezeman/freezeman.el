@@ -91,7 +91,7 @@
 ;; Example with use-package:
 ;;
 ;;   (use-package freezeman
-;;     :load-path "path/to/freezeman"
+;;     :load-path ("path/to/podman-runner" "path/to/freezeman")
 ;;     :commands (freezeman)
 ;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
 ;;             . freezeman-eglot-setup)
@@ -866,18 +866,6 @@ The container steps use -T, because they run without a pty."
          (reset-steps (and reset-role (list step-reset))))
     (append steps migrate-steps reset-steps)))
 
-(defun freezeman-podman--dry-run-steps (root steps)
-  "Log each of STEPS as a dry run in the events buffer of ROOT.  Return STEPS."
-  (let ((total (length steps))
-        (index 0)
-        (stack (freezeman-podman--stack-detail)))
-    (dolist (step steps)
-      (setq index (1+ index))
-      (let* ((words (plist-get step :words))
-             (detail (format "%s restore step %d/%d" stack index total)))
-        (podman-runner-dry-run root words detail)))
-    steps))
-
 (defun freezeman-podman-restore (file migrate reset-role)
   "Restore the backup FILE in the dev stack, after a confirmation.
 It deletes the development database.  If MIGRATE is non-nil, run the
@@ -902,7 +890,16 @@ the application its development settings after it."
       (let ((steps (freezeman-podman--restore-steps
                     root file migrate reset-role)))
         (if freezeman-podman-dry-run
-            (freezeman-podman--dry-run-steps root steps)
+            (let ((total (length steps))
+                  (index 0)
+                  (stack (freezeman-podman--stack-detail)))
+              (dolist (step steps)
+                (setq index (1+ index))
+                (let* ((words (plist-get step :words))
+                       (detail (format "%s restore step %d/%d"
+                                       stack index total)))
+                  (podman-runner-dry-run root words detail)))
+              steps)
           (podman-runner-run-steps root steps "*freezeman-podman: restore*"
                                    "Freezeman restore"))))))
 
