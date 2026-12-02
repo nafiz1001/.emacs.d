@@ -26,12 +26,17 @@
 ;;
 ;; All of them, but the menus, run in the `dev' container of
 ;; oci/compose.dev.yaml (see oci/DEVELOPMENT.md of the checkout).  They
-;; use "podman-compose exec" with oci/compose.base.yaml,
+;; use "podman-compose exec" with oci/compose.prod.yaml,
 ;; oci/compose.dev.yaml and the files of `freezeman-compose-extra-files'
 ;; (default compose.emacs.yaml next to this file).  If `dev' does not
 ;; run, they start the stack first with "podman-compose up -d
 ;; --no-recreate".  This also starts `db' and builds the missing images
 ;; of `dev' and `db'.  If `dev' runs, they reuse it.
+;;
+;; The service `web-dev' (nginx) is the entry of the dev stack, at
+;; http://localhost:9000.  It passes /api/ to uwsgi in `dev', which
+;; forwards to `freezeman-manage-runserver', and the other paths to
+;; `freezeman-npm-start'.  "up -d" in the podman menu starts it.
 ;;
 ;; Eglot sends host file names to the servers.  So the container must
 ;; mount the checkout at its host path: set CONTAINER_FMS_ROOT in
@@ -56,9 +61,9 @@
 ;; use.  p in `freezeman', or M-x `freezeman-podman', opens it:
 ;;
 ;; - s: switch the stack between dev (default) and prod.  The dev stack
-;;   uses oci/compose.base.yaml, oci/compose.dev.yaml and the files of
-;;   `freezeman-compose-extra-files'.  The prod stack uses
-;;   oci/compose.base.yaml and oci/compose.prod.yaml.  The stack
+;;   uses oci/compose.prod.yaml, oci/compose.dev.yaml and the files of
+;;   `freezeman-compose-extra-files'.  The prod stack uses only
+;;   oci/compose.prod.yaml.  The stack
 ;;   changes only the menu.  The other commands always use `dev'.
 ;; - u, b, l, e, r: menus of "up", "build", "logs", "exec" and "run"
 ;;   with their switches.  d, S and p run "down", "stop" and "ps".
@@ -133,7 +138,7 @@ Freezeman checkout."
 ;; because only Emacs uses the language servers that it adds.
 (defcustom freezeman-compose-extra-files
   (list (expand-file-name "compose.emacs.yaml" freezeman--directory))
-  "Compose files after oci/compose.base.yaml and oci/compose.dev.yaml.
+  "Compose files after oci/compose.prod.yaml and oci/compose.dev.yaml.
 podman-compose reads them in this order.  A relative name is relative
 to the root of the Freezeman checkout."
   :type '(repeat file))
@@ -188,10 +193,10 @@ Signal a `user-error' if there is none."
 
 (defun freezeman--compose-args (root)
   "Return the \"-f FILE\" arguments of podman-compose for ROOT.
-The files are oci/compose.base.yaml, oci/compose.dev.yaml and the files of
+The files are oci/compose.prod.yaml, oci/compose.dev.yaml and the files of
 `freezeman-compose-extra-files'."
   (let* ((oci (file-name-concat root "oci"))
-         (base (list (file-name-concat oci "compose.base.yaml")
+         (base (list (file-name-concat oci "compose.prod.yaml")
                      (file-name-concat oci "compose.dev.yaml")))
          (extra (mapcar (lambda (file) (expand-file-name file root))
                         freezeman-compose-extra-files))
@@ -228,7 +233,7 @@ They log the command and return its list of words.")
   "Return the service names of the current stack."
   (if (eq freezeman-podman-stack 'prod)
       '("db" "backend" "web")
-    '("db" "dev")))
+    '("db" "dev" "web-dev")))
 
 (defun freezeman-podman--compose-args (root)
   "Return the \"-f FILE\" arguments of the current stack for ROOT.
@@ -236,9 +241,8 @@ The dev stack keeps the files of `freezeman-compose-extra-files'.  The
 prod stack has no \"dev\" service for them to override."
   (if (eq freezeman-podman-stack 'prod)
       (let* ((oci (file-name-concat root "oci"))
-             (base (file-name-concat oci "compose.base.yaml"))
              (prod (file-name-concat oci "compose.prod.yaml")))
-        (list "-f" base "-f" prod))
+        (list "-f" prod))
     (freezeman--compose-args root)))
 
 (defun freezeman-podman--stack-description (&optional _suffix)
@@ -324,10 +328,8 @@ switch to it."
 ;; functions below, in a real `dev' container.
 ;;
 ;; The commands quote each word with `shell-quote-argument', because
-;; `async-shell-command' uses cmd.exe on native Windows.  The servers
-;; listen on 0.0.0.0, because the published ports connect to the
-;; container IP.  The working directory in `dev' is the root of the
-;; checkout.
+;; `async-shell-command' uses cmd.exe on native Windows.  The working
+;; directory in `dev' is the root of the checkout.
 
 ;;;###autoload
 (defun freezeman-manage-runserver ()
@@ -336,8 +338,10 @@ Kill the buffer of an earlier server first."
   (interactive)
   (let* ((root (freezeman--root))
          (default-directory root)
+         ;; uwsgi in `dev' forwards each request of web-dev to this
+         ;; address (oci/backend/uwsgi.dev.ini of the checkout).
          (command (freezeman--dev-shell-command
-                   root "python" "backend/manage.py" "runserver" "0.0.0.0:8000")))
+                   root "python" "backend/manage.py" "runserver" "127.0.0.1:8001")))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer "python manage.py runserver")
     (async-shell-command command "python manage.py runserver")))
@@ -349,6 +353,7 @@ Kill the buffer of an earlier run first."
   (interactive)
   (let* ((root (freezeman--root))
          (default-directory root)
+         ;; 0.0.0.0, because web-dev connects to the container IP.
          (command (freezeman--dev-shell-command
                    root "npm" "--prefix" "frontend" "start" "--" "--host" "0.0.0.0")))
     (freezeman--ensure-dev root)

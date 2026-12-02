@@ -5,8 +5,9 @@
 ;; These tests run the real commands in the `dev' container of a
 ;; Freezeman checkout.  They need podman-compose, the checkout in
 ;; FREEZEMAN_ROOT, CONTAINER_FMS_ROOT in oci/.env set to that path, and
-;; the language servers of oci/compose.local.yaml.  They start
-;; runserver on port 8000.  Run from the root of the Emacs
+;; the language servers of compose.emacs.yaml (next to freezeman.el).
+;; They start runserver on 127.0.0.1:8001 in `dev'.  Run from the root
+;; of the Emacs
 ;; configuration, outside any sandbox:
 ;;
 ;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
