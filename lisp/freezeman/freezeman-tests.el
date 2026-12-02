@@ -121,7 +121,9 @@ empty."
   (let ((freezeman-project-root nil)
         (default-directory temporary-file-directory))
     (cl-letf (((symbol-function 'project-current) #'ignore))
-      (dolist (command '(freezeman-backend freezeman-frontend freezeman-shell))
+      (dolist (command '(freezeman-manage-runserver
+                         freezeman-npm-start
+                         freezeman-manage-shell))
         (should-error (freezeman-tests--with-stubs (funcall command))
                       :type 'user-error)))))
 
@@ -166,17 +168,17 @@ A relative extra file is relative to the root."
     (should (equal default (list expected)))
     (should (file-exists-p expected))))
 
-(ert-deftest freezeman-tests-backend-command ()
+(ert-deftest freezeman-tests-manage-runserver-command ()
   (let* ((system-type 'gnu/linux)
          (freezeman-project-root "/srv/freezeman")
-         (calls (freezeman-tests--with-stubs (freezeman-backend))))
+         (calls (freezeman-tests--with-stubs (freezeman-manage-runserver))))
     (should (equal (car (freezeman-tests--calls-of 'async-shell-command calls))
                    '(async-shell-command
                      "podman-compose -f /srv/freezeman/oci/compose.base.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev python backend/manage.py runserver 0.0.0.0\\:8000"
                      "python manage.py runserver"
                      "/srv/freezeman/")))))
 
-(ert-deftest freezeman-tests-backend-command-windows ()
+(ert-deftest freezeman-tests-manage-runserver-command-windows ()
   "The space in the root tests the quoting for cmd.exe.
 `system-type' is bound inside the stubs: stubbing the primitive
 `call-process' compiles a native trampoline, which fails on a fake
@@ -185,31 +187,31 @@ A relative extra file is relative to the root."
     (let* ((freezeman-project-root "/srv/free man")
            (calls (freezeman-tests--with-stubs
                    (let ((system-type 'windows-nt))
-                     (freezeman-backend))))
+                     (freezeman-manage-runserver))))
            (call (car (freezeman-tests--calls-of 'async-shell-command calls))))
       (should (equal
                (nth 1 call)
                "\"podman-compose\" \"-f\" \"/srv/free man/oci/compose.base.yaml\" \"-f\" \"/srv/free man/oci/compose.dev.yaml\" \"exec\" \"dev\" \"python\" \"backend/manage.py\" \"runserver\" \"0.0.0.0:8000\"")))))
 
-(ert-deftest freezeman-tests-frontend-command ()
+(ert-deftest freezeman-tests-npm-start-command ()
   (let* ((system-type 'gnu/linux)
          (freezeman-project-root "/srv/freezeman")
-         (calls (freezeman-tests--with-stubs (freezeman-frontend))))
+         (calls (freezeman-tests--with-stubs (freezeman-npm-start))))
     (should (equal (car (freezeman-tests--calls-of 'async-shell-command calls))
                    '(async-shell-command
                      "podman-compose -f /srv/freezeman/oci/compose.base.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev npm --prefix frontend start -- --host 0.0.0.0"
                      "npm start"
                      "/srv/freezeman/")))))
 
-(ert-deftest freezeman-tests-shell-command ()
+(ert-deftest freezeman-tests-manage-shell-command ()
   "The shell command, and the temporary files in the checkout."
   (let* ((temp-root (make-temp-file "freezeman-tests-" t))
          (temp-directory (file-name-concat temp-root "emacs-tmp/")))
     (unwind-protect
         (let* ((system-type 'gnu/linux)
                (freezeman-project-root "/srv/freezeman")
-               (freezeman-shell-temp-directory temp-directory)
-               (calls (freezeman-tests--with-stubs (freezeman-shell)))
+               (freezeman-manage-shell-temp-directory temp-directory)
+               (calls (freezeman-tests--with-stubs (freezeman-manage-shell)))
                (buffer (get-buffer "*freezeman-tests-python*")))
           (unwind-protect
               (progn
@@ -227,8 +229,8 @@ A relative extra file is relative to the root."
 
 (ert-deftest freezeman-tests-kill-old-buffer ()
   (let ((freezeman-project-root "/srv/freezeman"))
-    (dolist (case '((freezeman-backend . "python manage.py runserver")
-                    (freezeman-frontend . "npm start")))
+    (dolist (case '((freezeman-manage-runserver . "python manage.py runserver")
+                    (freezeman-npm-start . "npm start")))
       (let ((old (get-buffer-create (cdr case))))
         (freezeman-tests--with-stubs (funcall (car case)))
         (should-not (buffer-live-p old)))
@@ -238,7 +240,7 @@ A relative extra file is relative to the root."
 (ert-deftest freezeman-tests-dev-running ()
   "If `dev' runs, the commands do not run \"up\"."
   (let* ((freezeman-project-root "/srv/freezeman")
-         (calls (freezeman-tests--with-stubs (freezeman-backend)))
+         (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
          (processes (freezeman-tests--calls-of 'call-process calls)))
     (should (= (length processes) 1))
     (should (member "ps" (car processes)))))
@@ -247,7 +249,7 @@ A relative extra file is relative to the root."
   "The service label can be the first label."
   (let* ((freezeman-project-root "/srv/freezeman")
          (freezeman-tests--ps-output "running,com.docker.compose.service=dev,\n")
-         (calls (freezeman-tests--with-stubs (freezeman-backend)))
+         (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
          (processes (freezeman-tests--calls-of 'call-process calls)))
     (should (= (length processes) 1))))
 
@@ -259,7 +261,7 @@ A relative extra file is relative to the root."
                          "running,com.docker.compose.service=db,\n"
                          "running,com.docker.compose.service=devx,\n"))
       (let* ((freezeman-tests--ps-output ps-output)
-             (calls (freezeman-tests--with-stubs (freezeman-backend)))
+             (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
              (processes (freezeman-tests--calls-of 'call-process calls))
              (up (nth 1 processes))
              (up-tail (last up 4)))
@@ -272,7 +274,7 @@ A relative extra file is relative to the root."
         (freezeman-tests--ps-output "")
         (freezeman-tests--up-status 1))
     (let ((display-buffer-alist '((".*" display-buffer-no-window))))
-      (should-error (freezeman-tests--with-stubs (freezeman-backend))
+      (should-error (freezeman-tests--with-stubs (freezeman-manage-runserver))
                     :type 'user-error))
     ;; The events buffer has the failed "up".
     (let ((events (freezeman-podman-tests--events-text "freezeman")))

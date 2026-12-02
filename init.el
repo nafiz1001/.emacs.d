@@ -764,8 +764,8 @@
 (use-package freezeman
   :ensure nil
   :load-path "lisp/freezeman"
-  :commands (freezeman-backend freezeman-frontend freezeman-shell
-             freezeman-install-tools freezeman-eglot-setup
+  :commands (freezeman-manage-runserver freezeman-npm-start
+             freezeman-manage-shell freezeman-install-tools freezeman-eglot-setup
              freezeman-flymake-eslint-setup
              freezeman-podman freezeman-podman-events-buffer)
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)

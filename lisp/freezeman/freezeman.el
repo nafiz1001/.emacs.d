@@ -9,10 +9,10 @@
 ;; Commands to run the parts of a Freezeman checkout
 ;; (https://github.com/c3g/freezeman) from Emacs:
 ;;
-;; - `freezeman-backend': Django development server
+;; - `freezeman-manage-runserver': Django development server
 ;;   ("python manage.py runserver").
-;; - `freezeman-frontend': "npm start" in the frontend.
-;; - `freezeman-shell': Django shell in an inferior Python buffer.
+;; - `freezeman-npm-start': "npm start" in the frontend.
+;; - `freezeman-manage-shell': Django shell in an inferior Python buffer.
 ;; - `freezeman-eglot-setup': run the language servers through Eglot.
 ;; - `freezeman-install-tools': install the language servers and
 ;;   eslint_d.
@@ -98,8 +98,8 @@
 ;;
 ;;   (use-package freezeman
 ;;     :load-path "path/to/freezeman"
-;;     :commands (freezeman-backend freezeman-frontend freezeman-shell
-;;                freezeman-install-tools freezeman-eglot-setup
+;;     :commands (freezeman-manage-runserver freezeman-npm-start
+;;                freezeman-manage-shell freezeman-install-tools freezeman-eglot-setup
 ;;                freezeman-flymake-eslint-setup
 ;;                freezeman-podman freezeman-podman-events-buffer)
 ;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
@@ -159,8 +159,8 @@ which has the same path in the container."
 
 ;; python.el sends code through temporary files, which the container
 ;; must see.  logs/ is git-ignored.
-(defcustom freezeman-shell-temp-directory "logs/emacs-tmp/"
-  "Directory of the temporary files of `freezeman-shell'.
+(defcustom freezeman-manage-shell-temp-directory "logs/emacs-tmp/"
+  "Directory of the temporary files of `freezeman-manage-shell'.
 It must be in the checkout, which has the same path in the
 container.  A relative name is relative to the root of the Freezeman
 checkout."
@@ -641,7 +641,7 @@ In a dry run, start nothing and return the list of words."
 ;; checkout.
 
 ;;;###autoload
-(defun freezeman-backend ()
+(defun freezeman-manage-runserver ()
   "Run the Django development server of the Freezeman backend.
 Kill the buffer of an earlier server first."
   (interactive)
@@ -654,7 +654,7 @@ Kill the buffer of an earlier server first."
     (async-shell-command command "python manage.py runserver")))
 
 ;;;###autoload
-(defun freezeman-frontend ()
+(defun freezeman-npm-start ()
   "Run \"npm start\" in the Freezeman frontend.
 Kill the buffer of an earlier run first."
   (interactive)
@@ -667,7 +667,7 @@ Kill the buffer of an earlier run first."
     (async-shell-command command "npm start")))
 
 ;;;###autoload
-(defun freezeman-shell ()
+(defun freezeman-manage-shell ()
   "Run the Django shell of the Freezeman backend in an inferior Python.
 To restart the shell, kill its buffer and run this command again.
 `python-shell-restart' loses the container settings."
@@ -682,8 +682,8 @@ To restart the shell, kill its buffer and run this command again.
          ;; run-python splits its command with `split-string-and-unquote',
          ;; not with a shell, so quote with its inverse.
          (command (combine-and-quote-strings words))
-         (temp-directory (expand-file-name freezeman-shell-temp-directory
-                                           root)))
+         (temp-directory (expand-file-name
+                          freezeman-manage-shell-temp-directory root)))
     (freezeman--ensure-dev root)
     (make-directory temp-directory t)
     (let* ((process

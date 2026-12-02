@@ -38,7 +38,7 @@
   (let ((kill-buffer-query-functions nil))
     (kill-buffer buffer)))
 
-(ert-deftest freezeman-live-tests-backend-restart ()
+(ert-deftest freezeman-live-tests-manage-runserver-restart ()
   "runserver starts, and starts again after its buffer is killed.
 The second start fails with \"port is already in use\" if killing
 the buffer leaves runserver alive in the container."
@@ -47,7 +47,7 @@ the buffer leaves runserver alive in the container."
   (let ((freezeman-project-root freezeman-live-tests--root)
         (display-buffer-alist '((".*" display-buffer-no-window))))
     (dotimes (_ 2)
-      (freezeman-backend)
+      (freezeman-manage-runserver)
       (let ((buffer (get-buffer "python manage.py runserver")))
         (should (freezeman-live-tests--wait-for
                  buffer "Starting development server\\|port is already in use"
@@ -59,14 +59,14 @@ the buffer leaves runserver alive in the container."
         ;; Let the container process see the hangup.
         (sleep-for 3)))))
 
-(ert-deftest freezeman-live-tests-shell ()
+(ert-deftest freezeman-live-tests-manage-shell ()
   "The Django shell runs single-line and multi-line code.
 python.el sends multi-line code through a temporary file."
   (skip-unless (and freezeman-live-tests--root
                     (executable-find "podman-compose")))
   (let ((freezeman-project-root freezeman-live-tests--root)
         (display-buffer-alist '((".*" display-buffer-no-window))))
-    (freezeman-shell)
+    (freezeman-manage-shell)
     (let* ((process (python-shell-get-process-or-error))
            (buffer (process-buffer process)))
       (unwind-protect
