@@ -759,22 +759,17 @@
 ;;; Projects
 
 ;; Commands to run the Freezeman backend, frontend and shell, and the
-;; Eglot servers, in the dev container of the checkout (lisp/freezeman).
+;; Eglot servers, in the dev container of the checkout, and a transient
+;; menu for its podman commands (lisp/freezeman).
 (use-package freezeman
   :ensure nil
   :load-path "lisp/freezeman"
   :commands (freezeman-backend freezeman-frontend freezeman-shell
              freezeman-install-tools freezeman-eglot-setup
-             freezeman-flymake-eslint-setup)
+             freezeman-flymake-eslint-setup
+             freezeman-podman freezeman-podman-events-buffer)
   :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
          . freezeman-eglot-setup))
-
-;; Transient menu for podman and podman-compose on the Freezeman stack
-;; (lisp/freezeman-podman).
-(use-package freezeman-podman
-  :ensure nil
-  :load-path "lisp/freezeman-podman"
-  :commands (freezeman-podman freezeman-podman-events-buffer))
 
 ;;; Late Init
 
