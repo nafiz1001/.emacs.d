@@ -645,20 +645,58 @@ text of the checked buffer."
     (should (eq freezeman-podman-stack 'dev))))
 
 (ert-deftest freezeman-tests-menu ()
-  "Each key of `freezeman' runs its command."
-  (dolist (case '(("r" . freezeman-manage-runserver)
-                  ("n" . freezeman-npm-start)
-                  ("s" . freezeman-manage-shell)
-                  ("i" . freezeman-install-tools)
-                  ("p" . freezeman-podman)
-                  ("E" . freezeman-podman-events-buffer)))
+  "Each key of `freezeman', and the new keys of `freezeman-podman', run
+their command."
+  (pcase-dolist (`(,menu ,key ,expected)
+                 '((freezeman "r" freezeman-manage-runserver)
+                   (freezeman "n" freezeman-npm-start)
+                   (freezeman "s" freezeman-manage-shell)
+                   (freezeman "i" freezeman-install-tools)
+                   (freezeman "p" freezeman-podman)
+                   (freezeman "E" freezeman-podman-events-buffer)
+                   (freezeman-podman "t" freezeman-podman-dev-shell)))
     ;; The layout format changes between transient versions: a list or
     ;; a vector, with the properties at different places.
-    (let* ((suffix (transient-get-suffix 'freezeman (car case)))
+    (let* ((suffix (transient-get-suffix menu key))
            (spec (if (vectorp suffix) (append suffix nil) suffix))
            (words (flatten-tree spec))
            (command (cadr (memq :command words))))
-      (should (eq command (cdr case))))))
+      (should (eq command expected)))))
+
+(ert-deftest freezeman-tests-dev-container ()
+  "The name comes from the labels of the project and of `dev'."
+  (let* ((freezeman-project-root "/srv/freezeman")
+         (freezeman-tests--ps-output "freezeman_dev_1\n")
+         (name nil)
+         (calls (freezeman-tests--with-stubs
+                 (setq name (freezeman--dev-container "/srv/freezeman/"))))
+         (ps (car (freezeman-tests--calls-of 'call-process calls))))
+    (should (equal name "freezeman_dev_1"))
+    (should (member "label=io.podman.compose.project=freezeman" ps))
+    (should (member "label=com.docker.compose.service=dev" ps)))
+  (let ((freezeman-tests--ps-output ""))
+    (should-error (freezeman-tests--with-stubs
+                   (freezeman--dev-container "/srv/freezeman/"))
+                  :type 'user-error)))
+
+(ert-deftest freezeman-tests-dev-shell ()
+  "The shell runs bash in the root of the checkout in `dev'."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (shell-calls nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'freezeman--dev-container)
+                   (lambda (_root) "freezeman_dev_1"))
+                  ((symbol-function 'shell)
+                   (lambda (buffer program)
+                     (let ((directory (buffer-local-value 'default-directory
+                                                          buffer)))
+                       (push (list (buffer-name buffer) program directory)
+                             shell-calls)))))
+          (freezeman-tests--with-stubs (freezeman-podman-dev-shell))
+          (should (equal shell-calls
+                         '(("*freezeman dev shell*" "/bin/bash"
+                            "/podman:freezeman_dev_1:/srv/freezeman/")))))
+      (freezeman--kill-buffer "*freezeman dev shell*"))))
 
 (ert-deftest freezeman-podman-tests-compose-commands ()
   (freezeman-podman-tests--dry

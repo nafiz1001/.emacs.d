@@ -67,6 +67,8 @@
 ;; - L: menu of the colored logs of the containers (podman logs).
 ;; - R: restore a production database in the dev stack.  It follows
 ;;   "Restore a production database" of oci/DEVELOPMENT.md.
+;; - t: a shell in `dev' through TRAMP, at the root of the checkout.
+;;   Like the other commands, it always uses `dev'.
 ;; - E: `freezeman-podman-events-buffer'.
 ;;
 ;; Each menu command runs in a buffer "*freezeman-podman: SUBCOMMAND*"
@@ -114,6 +116,7 @@
 (require 'seq)
 (require 'cl-lib)
 (require 'comint)
+(require 'shell)
 (require 'flymake)
 (require 'transient)
 
@@ -628,6 +631,40 @@ In a dry run, start nothing and return the list of words."
     (when buffer
       (let ((kill-buffer-query-functions nil))
         (kill-buffer buffer)))))
+
+;; lisp/freezeman/freezeman-tests.el tests these functions.
+(defun freezeman--dev-container (root)
+  "Return the name of the running `dev' container of ROOT."
+  (let* ((project (concat "label=io.podman.compose.project="
+                          freezeman-podman--project))
+         (service "label=com.docker.compose.service=dev")
+         (words (list "podman" "ps" "--format" "{{.Names}}"
+                      "--filter" project "--filter" service))
+         (result (freezeman-podman--call root words))
+         (status (car result))
+         (output (cdr result))
+         (names (split-string output "\n" t)))
+    (unless (and (eql status 0) names)
+      (user-error "No running Freezeman dev container.  See the events buffer"))
+    (car names)))
+
+(defun freezeman-podman-dev-shell ()
+  "Open a shell in `dev' through TRAMP, at the root of the checkout.
+Start `dev' first if it does not run.  If the buffer has a live shell,
+switch to it."
+  (interactive)
+  (let ((root (freezeman--root)))
+    (freezeman--ensure-dev root)
+    (let* ((container (freezeman--dev-container root))
+           ;; The container mounts the checkout at its host path.
+           (directory (concat "/podman:" container ":" root))
+           (buffer (get-buffer-create "*freezeman dev shell*")))
+      ;; `shell' starts the shell in the default-directory of BUFFER.
+      (unless (comint-check-proc buffer)
+        (with-current-buffer buffer
+          (setq default-directory directory)))
+      ;; With a program, `shell' does not ask for the remote shell.
+      (shell buffer "/bin/bash"))))
 
 ;; lisp/freezeman/freezeman-tests.el tests these commands with stubs.
 ;; lisp/freezeman/freezeman-live-tests.el tests them, and the Eglot
@@ -1394,6 +1431,7 @@ the application its development settings after it."
     ("L" "Colored logs..." freezeman-podman-color-logs-menu)]
    ["Other"
     ("R" "Restore a database..." freezeman-podman-restore-menu)
+    ("t" "Shell in dev (TRAMP)" freezeman-podman-dev-shell)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])
 
 ;; lisp/freezeman/freezeman-tests.el tests this menu.
