@@ -76,10 +76,12 @@
 ;; directory name of the checkout.  Two checkouts with the same
 ;; directory name share one buffer.  It logs the start and the end of
 ;; each podman command of the menu and of the commands above (the
-;; lookups of `dev', the install of the tools, the ESLint process and
-;; the contact of Eglot), each restore step and retry, and each dry
-;; run.  The command lines are quoted for a shell, so you can copy them
-;; into a terminal.  The buffer has no size limit.
+;; lookups of `dev', the install of the tools and the contact of Eglot),
+;; each restore step and retry, and each dry run.  Each Flymake check
+;; runs ESLint, so the buffer logs ESLint only if it fails: its standard
+;; error and an exit status other than 0 and 1.  The command lines are
+;; quoted for a shell, so you can copy them into a terminal.  The buffer
+;; has no size limit.
 ;;
 ;; The standard output of a command stays in the command buffer.  The
 ;; standard error goes to both buffers, as "[stderr]" entries in the
@@ -295,9 +297,6 @@ prod stack has no \"dev\" service for them to override."
 
 ;;;; Events buffer
 
-(defvar-local freezeman-podman--events-root nil
-  "Root of the Freezeman checkout that the events buffer belongs to.")
-
 (define-derived-mode freezeman-podman-events-mode special-mode
   "Freezeman-Podman-Events"
   "Mode of the events buffer of freezeman-podman.")
@@ -310,8 +309,7 @@ prod stack has no \"dev\" service for them to override."
          (buffer (get-buffer-create buffer-name)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'freezeman-podman-events-mode)
-        (freezeman-podman-events-mode))
-      (setq freezeman-podman--events-root root))
+        (freezeman-podman-events-mode)))
     buffer))
 
 ;;;###autoload
@@ -469,16 +467,22 @@ BUFFER."
                   :name "freezeman-podman-stderr"
                   :noquery t
                   :filter #'freezeman-podman--stderr-filter))
-         (process (make-process
-                   :name "freezeman-podman"
-                   :buffer buffer
-                   :command words
-                   :connection-type type
-                   :coding coding
-                   :noquery t
-                   :stderr stderr
-                   :filter filter
-                   :sentinel sentinel)))
+         (process (condition-case err
+                      (make-process
+                       :name "freezeman-podman"
+                       :buffer buffer
+                       :command words
+                       :connection-type type
+                       :coding coding
+                       :noquery t
+                       :stderr stderr
+                       :filter filter
+                       :sentinel sentinel)
+                    ;; No process uses the pipe.  Delete it, so that it
+                    ;; does not stay open.
+                    (error
+                     (delete-process stderr)
+                     (signal (car err) (cdr err))))))
     (process-put stderr 'freezeman-podman-root root)
     (process-put stderr 'freezeman-podman-short short)
     (process-put stderr 'freezeman-podman-target process)
@@ -490,14 +494,17 @@ BUFFER."
     ;; As `comint-exec' does: the output goes after the text that the
     ;; buffer already has.
     (with-current-buffer buffer
-      (set-marker (process-mark process) (point-max)))
+      (let ((mark (process-mark process)))
+        (set-marker mark (point-max))))
     process))
 
+;; lisp/freezeman/freezeman-tests.el tests the log of a quiet process.
 (defun freezeman-podman--finish (process)
   "Log the end of PROCESS and show it in its buffer.
-Do not show it if PROCESS is quiet.  Return the exit status, or nil if
-a signal ended PROCESS.  Call this first in a sentinel.  Then the
-standard error is complete."
+If PROCESS is quiet, do not show it, and log it only if its exit
+status is not 0 or 1.  Return the exit status, or nil if a signal
+ended PROCESS.  Call this first in a sentinel.  Then the standard
+error is complete."
   (let* ((root (process-get process 'freezeman-podman-root))
          (short (process-get process 'freezeman-podman-short))
          (stderr (process-get process 'freezeman-podman-stderr))
@@ -506,13 +513,20 @@ standard error is complete."
          (signaled (eq (process-status process) 'signal))
          (word (if signaled "signal" "exit"))
          (kind (format "%s %d" word code))
-         (line (format "\nProcess finished: %s [%s]\n" short kind)))
+         (line (format "\nProcess finished: %s [%s]\n" short kind))
+         ;; ESLint, the only quiet process, exits with 1 if it finds
+         ;; errors in the code.  A new Flymake check kills the earlier
+         ;; process with a signal.  Each check runs ESLint, so these
+         ;; normal ends would fill the events buffer.
+         (failed (and (not signaled) (not (memq code '(0 1))))))
     ;; The pipe of the standard error is read apart from the process.
-    ;; Read what is left before the pipe process goes away.
+    ;; PROCESS has ended, so its standard error is already in the pipe.
+    ;; A timeout of 0 reads it with no wait.
     (when (process-live-p stderr)
-      (accept-process-output stderr 0.05)
+      (accept-process-output stderr 0)
       (delete-process stderr))
-    (freezeman-podman--log root kind short)
+    (when (or (not quiet) failed)
+      (freezeman-podman--log root kind short))
     (unless quiet
       (freezeman-podman--show process line))
     (and (not signaled) code)))
@@ -575,8 +589,6 @@ In a dry run, start nothing and return the list of words."
 ;; lisp/freezeman/freezeman-tests.el tests this function.
 (defun freezeman--ensure-dev (root)
   "Start the `dev' container of ROOT if it does not run."
-  (unless (executable-find "podman-compose")
-    (user-error "podman-compose is not installed"))
   (let* ((compose-args (freezeman--compose-args root))
          ;; podman-compose ps has no --filter option.  It lists the
          ;; containers of the project, also the stopped ones.  The
@@ -840,7 +852,6 @@ Call REPORT-FN with the diagnostics."
          (output (generate-new-buffer " *freezeman-eslint*"))
          (stderr (generate-new-buffer " *freezeman-eslint stderr*"))
          (source (current-buffer)))
-    (freezeman-podman--log-start root command output 'dev)
     ;; The output buffer holds only the JSON, so the standard error goes
     ;; to its own buffer, and the sentinel adds no status line.
     (let ((process (freezeman-podman--spawn
@@ -1161,13 +1172,30 @@ The container steps use -T, because they run without a pty."
          (reset-steps (and reset-role (list step-reset))))
     (append steps migrate-steps reset-steps)))
 
-(defun freezeman-podman--send-file (process file)
-  "Send the bytes of FILE to the standard input of PROCESS, then close it."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (insert-file-contents-literally file)
-    (process-send-region process (point-min) (point-max)))
-  (process-send-eof process))
+(defconst freezeman-podman--chunk-size 65536
+  "Number of bytes that `freezeman-podman--send-chunk' sends at a time.")
+
+;; A backup can be large.  One send of the whole file keeps Emacs busy
+;; until psql reads it.  A timer between the chunks lets Emacs read
+;; input.  lisp/freezeman/freezeman-tests.el tests this function.
+(defun freezeman-podman--send-chunk (process file offset)
+  "Send the bytes of FILE from OFFSET to the standard input of PROCESS.
+Send one chunk, then start a timer for the next one.  After the last
+chunk, close the standard input."
+  (when (process-live-p process)
+    (let* ((attributes (file-attributes file))
+           (size (file-attribute-size attributes))
+           (full-end (+ offset freezeman-podman--chunk-size))
+           (end (min size full-end)))
+      (when (< offset end)
+        (let ((chunk (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally file nil offset end)
+                       (buffer-string))))
+          (process-send-string process chunk)))
+      (if (< end size)
+          (run-at-time 0 nil #'freezeman-podman--send-chunk process file end)
+        (process-send-eof process)))))
 
 (defun freezeman-podman--start-step (root buffer steps index total tries)
   "Start the first of STEPS in BUFFER.
@@ -1200,7 +1228,7 @@ the try of a step with :retry."
                          :total total :tries tries)))
         (process-put process 'freezeman-podman-state state)
         (when stdin-file
-          (freezeman-podman--send-file process stdin-file))))))
+          (freezeman-podman--send-chunk process stdin-file 0))))))
 
 (defun freezeman-podman--step-sentinel (process _event)
   "Sentinel of a restore step: start the next step, retry or stop."

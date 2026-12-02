@@ -801,7 +801,6 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
       (should-not (string-match-p "images" b)))
     (with-current-buffer "*freezeman-podman events: a*"
       (should (derived-mode-p 'freezeman-podman-events-mode))
-      (should (equal freezeman-podman--events-root "/srv/a/"))
       (should buffer-read-only))))
 
 (ert-deftest freezeman-podman-tests-events-restore-steps ()
@@ -932,6 +931,58 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                   (should (string-match-p "Process finished"
                                           (buffer-string))))))
           (kill-buffer buffer))))))
+
+(ert-deftest freezeman-tests-finish-quiet-log ()
+  "A quiet process is logged only if it exits with a status other than 0 or 1."
+  (skip-unless (executable-find "sh"))
+  (pcase-dolist (`(,code . ,logged) '((0 . nil) (1 . nil) (2 . t)))
+    (freezeman-podman-tests--dry
+      (let* ((buffer (generate-new-buffer " *freezeman-tests-finish*"))
+             (script (format "exit %d" code))
+             (process (freezeman-podman--spawn
+                       "/srv/freezeman/" (list "sh" "-c" script) buffer
+                       :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
+        (unwind-protect
+            (progn
+              (while (process-live-p process)
+                (accept-process-output process 0.1))
+              (freezeman-podman--finish process)
+              ;; With no entry, the events buffer does not exist.
+              (if logged
+                  (let ((events (freezeman-podman-tests--events-text "freezeman"))
+                        (entry (format "^\\[exit %d\\] " code)))
+                    (should (string-match-p entry events)))
+                (should-not (get-buffer "*freezeman-podman events: freezeman*"))))
+          (kill-buffer buffer))))))
+
+(ert-deftest freezeman-tests-send-chunk ()
+  "The backup goes to the process in chunks, then the standard input closes."
+  (let* ((file (make-temp-file "freezeman-tests-backup"))
+         (freezeman-podman--chunk-size 4)
+         (sent nil)
+         (eof 0)
+         (timers nil))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (set-buffer-multibyte nil)
+            (insert "abcdefghij"))
+          (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
+                    ((symbol-function 'process-send-string)
+                     (lambda (_p string) (push string sent)))
+                    ((symbol-function 'process-send-eof)
+                     (lambda (_p) (setq eof (1+ eof))))
+                    ;; Run the timers in order, with no wait.
+                    ((symbol-function 'run-at-time)
+                     (lambda (_time _repeat function &rest args)
+                       (setq timers (append timers (list (cons function args)))))))
+            (freezeman-podman--send-chunk 'process file 0)
+            (while timers
+              (let ((timer (pop timers)))
+                (apply (car timer) (cdr timer)))))
+          (should (equal (nreverse sent) '("abcd" "efgh" "ij")))
+          (should (= eof 1)))
+      (delete-file file))))
 
 (ert-deftest freezeman-tests-stderr-buffer ()
   "With a stderr buffer, the filter adds the text there and not to the command buffer."
