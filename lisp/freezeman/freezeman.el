@@ -21,7 +21,7 @@
 ;;
 ;; All of them run in the `dev' container of oci/compose.dev.yaml
 ;; (see oci/DEVELOPMENT.md of the checkout).  They use
-;; "podman-compose exec" with oci/compose.yaml, oci/compose.dev.yaml
+;; "podman-compose exec" with oci/compose.base.yaml, oci/compose.dev.yaml
 ;; and the files of `freezeman-compose-extra-files' (default
 ;; compose.emacs.yaml next to this file).  If `dev' does not run, they
 ;; start it first with "podman-compose up -d --no-recreate dev".  If
@@ -84,7 +84,7 @@ Freezeman checkout."
 ;; because only Emacs uses the language servers that it adds.
 (defcustom freezeman-compose-extra-files
   (list (expand-file-name "compose.emacs.yaml" freezeman--directory))
-  "Compose files after oci/compose.yaml and oci/compose.dev.yaml.
+  "Compose files after oci/compose.base.yaml and oci/compose.dev.yaml.
 podman-compose reads them in this order.  A relative name is relative
 to the root of the Freezeman checkout."
   :type '(repeat file))
@@ -139,10 +139,10 @@ Signal a `user-error' if there is none."
 
 (defun freezeman--compose-args (root)
   "Return the \"-f FILE\" arguments of podman-compose for ROOT.
-The files are oci/compose.yaml, oci/compose.dev.yaml and the files of
+The files are oci/compose.base.yaml, oci/compose.dev.yaml and the files of
 `freezeman-compose-extra-files'."
   (let* ((oci (file-name-concat root "oci"))
-         (base (list (file-name-concat oci "compose.yaml")
+         (base (list (file-name-concat oci "compose.base.yaml")
                      (file-name-concat oci "compose.dev.yaml")))
          (extra (mapcar (lambda (file) (expand-file-name file root))
                         freezeman-compose-extra-files))

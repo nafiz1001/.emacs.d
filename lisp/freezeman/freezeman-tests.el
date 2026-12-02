@@ -137,7 +137,7 @@ Bind `calls' to the list of (FUNCTION . ARGS) in call order, with
 (ert-deftest freezeman-tests-compose-args ()
   "The extra files follow the files of the checkout, in order.
 A relative extra file is relative to the root."
-  (let ((base '("-f" "/srv/freezeman/oci/compose.yaml"
+  (let ((base '("-f" "/srv/freezeman/oci/compose.base.yaml"
                 "-f" "/srv/freezeman/oci/compose.dev.yaml")))
     (let ((freezeman-compose-extra-files nil))
       (should (equal (freezeman--compose-args "/srv/freezeman/") base)))
@@ -162,7 +162,7 @@ A relative extra file is relative to the root."
          (calls (freezeman-tests--with-stubs (freezeman-backend))))
     (should (equal (car (freezeman-tests--calls-of 'async-shell-command calls))
                    '(async-shell-command
-                     "podman-compose -f /srv/freezeman/oci/compose.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev python backend/manage.py runserver 0.0.0.0\\:8000"
+                     "podman-compose -f /srv/freezeman/oci/compose.base.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev python backend/manage.py runserver 0.0.0.0\\:8000"
                      "python manage.py runserver"
                      "/srv/freezeman/")))))
 
@@ -179,7 +179,7 @@ A relative extra file is relative to the root."
            (call (car (freezeman-tests--calls-of 'async-shell-command calls))))
       (should (equal
                (nth 1 call)
-               "\"podman-compose\" \"-f\" \"/srv/free man/oci/compose.yaml\" \"-f\" \"/srv/free man/oci/compose.dev.yaml\" \"exec\" \"dev\" \"python\" \"backend/manage.py\" \"runserver\" \"0.0.0.0:8000\"")))))
+               "\"podman-compose\" \"-f\" \"/srv/free man/oci/compose.base.yaml\" \"-f\" \"/srv/free man/oci/compose.dev.yaml\" \"exec\" \"dev\" \"python\" \"backend/manage.py\" \"runserver\" \"0.0.0.0:8000\"")))))
 
 (ert-deftest freezeman-tests-frontend-command ()
   (let* ((system-type 'gnu/linux)
@@ -187,7 +187,7 @@ A relative extra file is relative to the root."
          (calls (freezeman-tests--with-stubs (freezeman-frontend))))
     (should (equal (car (freezeman-tests--calls-of 'async-shell-command calls))
                    '(async-shell-command
-                     "podman-compose -f /srv/freezeman/oci/compose.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev npm --prefix frontend start -- --host 0.0.0.0"
+                     "podman-compose -f /srv/freezeman/oci/compose.base.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev npm --prefix frontend start -- --host 0.0.0.0"
                      "npm start"
                      "/srv/freezeman/")))))
 
@@ -205,7 +205,7 @@ A relative extra file is relative to the root."
               (progn
                 (should (equal (car (freezeman-tests--calls-of 'run-python calls))
                                '(run-python
-                                 "podman-compose -f /srv/freezeman/oci/compose.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev sh -c \"stty -echo && exec python backend/manage.py shell\""
+                                 "podman-compose -f /srv/freezeman/oci/compose.base.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev sh -c \"stty -echo && exec python backend/manage.py shell\""
                                  nil t "/srv/freezeman/")))
                 (should (file-directory-p temp-directory))
                 (should (equal (buffer-local-value 'temporary-file-directory
@@ -292,7 +292,7 @@ A relative extra file is relative to the root."
           (should (freezeman-tests--calls-of 'call-process calls))
           (should (equal contact
                          (append (list "podman-compose"
-                                       "-f" "/srv/freezeman/oci/compose.yaml"
+                                       "-f" "/srv/freezeman/oci/compose.base.yaml"
                                        "-f" "/srv/freezeman/oci/compose.dev.yaml"
                                        "exec" "-T" "dev" server "--stdio")
                                  options))))))
@@ -339,7 +339,7 @@ A relative extra file is relative to the root."
     (should (= process-count 1))
     (should (equal words
                    '("podman-compose"
-                     "-f" "/srv/freezeman/oci/compose.yaml"
+                     "-f" "/srv/freezeman/oci/compose.base.yaml"
                      "-f" "/srv/freezeman/oci/compose.dev.yaml"
                      "exec" "-T" "dev" "sh" "-c")))
     (should (string-match-p npm-regexp script))

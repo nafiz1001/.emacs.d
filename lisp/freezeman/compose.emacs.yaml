@@ -2,16 +2,16 @@
 # typescript-language-server, and eslint_d, to "dev" through a named volume, so they survive container
 # re-creation and image rebuilds without a change to the Containerfile of Freezeman.
 #
-# freezeman.el passes this file after oci/compose.yaml and oci/compose.dev.yaml
+# freezeman.el passes this file after oci/compose.base.yaml and oci/compose.dev.yaml
 # (`freezeman-compose-extra-files'). podman-compose takes the project directory, the project
-# name and .env from oci/compose.yaml. In a terminal, in oci/ of the checkout, pass the same
+# name and .env from oci/compose.base.yaml. In a terminal, in oci/ of the checkout, pass the same
 # files, or `up` recreates "dev" without this volume:
 #
-#   podman-compose -f compose.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml up -d
+#   podman-compose -f compose.base.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml up -d
 #
 # Install the servers with M-x freezeman-install-tools. To install them from a terminal:
 #
-#   podman-compose -f compose.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml \
+#   podman-compose -f compose.base.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml \
 #     exec dev npm i -g --prefix /opt/lsp basedpyright typescript-language-server eslint_d
 #
 # eslint_d 15 needs Node 22 or later. With an older Node in "dev", install eslint_d@14.
