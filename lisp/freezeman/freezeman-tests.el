@@ -11,6 +11,9 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'freezeman)
+;; freezeman-podman-db-psql loads sql.  Loaded inside a test, sql would
+;; replace the stub of `sql-postgres'.
+(require 'sql)
 
 ;; Without this, `let' binds the variable lexically in the tests, and
 ;; freezeman.el does not see the value.
@@ -657,7 +660,8 @@ their command."
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "p" freezeman-podman)
                    (freezeman "E" freezeman-podman-events-buffer)
-                   (freezeman-podman "t" freezeman-podman-dev-shell)))
+                   (freezeman-podman "t" freezeman-podman-dev-shell)
+                   (freezeman-podman "D" freezeman-podman-db-psql)))
     ;; The layout format changes between transient versions: a list or
     ;; a vector, with the properties at different places.
     (let* ((suffix (transient-get-suffix menu key))
@@ -684,6 +688,43 @@ their command."
                          '(("*freezeman dev shell*" "/bin/bash"
                             "/podman:freezeman_dev_1:/srv/freezeman/")))))
       (freezeman--kill-buffer "*freezeman dev shell*"))))
+
+(ert-deftest freezeman-tests-db-psql ()
+  "psql runs in `db' through sql.el, with no login parameters of sql.el."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (sql-calls nil))
+    (cl-letf (((symbol-function 'sql-postgres)
+               (lambda (buffer)
+                 (push (list buffer sql-postgres-program sql-postgres-options
+                             sql-postgres-login-params sql-user sql-server
+                             sql-database sql-port sql-default-directory
+                             default-directory)
+                       sql-calls))))
+      (let ((calls (freezeman-tests--with-stubs (freezeman-podman-db-psql))))
+        ;; The stubbed ps shows `db' exited, so the command starts it.
+        (should (seq-find (lambda (call) (member "up" call)) calls))))
+    (should (equal sql-calls
+                   '(("*freezeman psql*" "podman-compose"
+                      ("-f" "/srv/freezeman/oci/compose.prod.yaml"
+                       "-f" "/srv/freezeman/oci/compose.dev.yaml"
+                       "exec" "db" "sh" "-c"
+                       "stty -echo && exec psql --no-readline -P pager=off -U postgres -d \"$POSTGRES_DB\"")
+                      nil "" "" "" 0 nil "/srv/freezeman/"))))))
+
+(ert-deftest freezeman-tests-db-psql-reuse ()
+  "A live psql buffer is reused.  sql.el starts nothing."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (buffer (get-buffer-create "*freezeman psql*"))
+        (sql-called nil))
+    (unwind-protect
+        (progn
+          (make-pipe-process :name "freezeman-tests-process" :buffer buffer
+                             :noquery t)
+          (cl-letf (((symbol-function 'sql-postgres)
+                     (lambda (&rest _) (setq sql-called t))))
+            (freezeman-tests--with-stubs (freezeman-podman-db-psql)))
+          (should-not sql-called))
+      (freezeman--kill-buffer "*freezeman psql*"))))
 
 (ert-deftest freezeman-podman-tests-compose-commands ()
   (freezeman-podman-tests--dry

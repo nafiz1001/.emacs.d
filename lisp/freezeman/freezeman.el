@@ -64,7 +64,8 @@
 ;;   uses oci/compose.prod.yaml, oci/compose.dev.yaml and the files of
 ;;   `freezeman-compose-extra-files'.  The prod stack uses only
 ;;   oci/compose.prod.yaml.  The stack
-;;   changes only the menu.  The other commands always use `dev'.
+;;   changes only the menu.  The other commands always use `dev', or
+;;   `db' of the dev stack.
 ;; - u, b, l, e, r: menus of "up", "build", "logs", "exec" and "run"
 ;;   with their switches.  d, S and p run "down", "stop" and "ps".
 ;; - P, i, v, V, I, c: "podman ps -a", "images", "volume ls", remove the
@@ -75,6 +76,8 @@
 ;;   "Restore a production database" of oci/DEVELOPMENT.md.
 ;; - t: a shell in `dev' through TRAMP, at the root of the checkout.
 ;;   Like the other commands, it always uses `dev'.
+;; - D: psql in `db' of the dev stack, as the role postgres, in a SQLi
+;;   buffer (sql.el).  sql-mode buffers can send code to it.
 ;; - E: `freezeman-podman-events-buffer'.
 ;;
 ;; Each menu command runs in a buffer "*freezeman-podman: SUBCOMMAND*"
@@ -118,6 +121,14 @@
 (defvar eglot-server-programs)
 (declare-function eglot-managed-p "eglot")
 (defvar python-shell-prompt-detect-enabled)
+(defvar sql-postgres-program)
+(defvar sql-postgres-options)
+(defvar sql-postgres-login-params)
+(defvar sql-user)
+(defvar sql-server)
+(defvar sql-database)
+(defvar sql-port)
+(defvar sql-default-directory)
 
 (defgroup freezeman nil
   "Commands for Freezeman development."
@@ -321,6 +332,53 @@ switch to it."
       ;; The container mounts the checkout at its host path.
       (podman-runner-tramp-shell container :directory root
                                  :buffer "*freezeman dev shell*"))))
+
+;; lisp/freezeman/freezeman-tests.el tests this command.
+(defun freezeman-podman-db-psql ()
+  "Run psql in `db' of the dev stack in a SQLi buffer, as postgres.
+Start `db' first if it does not run.  If the buffer has a live psql,
+switch to it."
+  (interactive)
+  (let* ((root (freezeman--root))
+         (stack (freezeman--stack root))
+         (buffer-name "*freezeman psql*")
+         (process (get-buffer-process buffer-name)))
+    ;; `sql-product-interactive' reuses the buffer only if
+    ;; `sql-find-sqli-buffer' returns it first.
+    (if (process-live-p process)
+        (pop-to-buffer buffer-name)
+      (podman-runner-ensure-service stack "db")
+      ;; exec gives the container a TTY with echo on, and readline
+      ;; echoes the input again.  Without a TTY, psql shows no prompt.
+      ;; -P pager=off is the default of `sql-postgres-options', which
+      ;; the command replaces.  The db container has POSTGRES_DB from
+      ;; .env.
+      (let* ((script (concat "stty -echo && exec psql --no-readline"
+                             " -P pager=off -U postgres -d \"$POSTGRES_DB\""))
+             (container-command (list "sh" "-c" script))
+             (command (podman-runner-exec stack :service "db"
+                                          :command container-command))
+             (words (podman-runner-command-words command))
+             (headline (format "(db) %s" root))
+             (command-line (podman-runner-shell-command command)))
+        ;; sql.el starts the process.  Log the command that it gets.
+        (podman-runner-log stack :kind "psql" :headline headline
+                           :body command-line)
+        ;; Before the let: a defcustom loaded inside a let of its
+        ;; variable does not keep the let value reliably.
+        (require 'sql)
+        ;; `sql-comint-postgres' puts -U, -h and -p before the options
+        ;; and the database after them.  Empty values add nothing.
+        (let ((sql-postgres-program (car words))
+              (sql-postgres-options (cdr words))
+              (sql-postgres-login-params nil)
+              (sql-user "")
+              (sql-server "")
+              (sql-database "")
+              (sql-port 0)
+              (sql-default-directory nil)
+              (default-directory root))
+          (sql-postgres buffer-name))))))
 
 ;; lisp/freezeman/freezeman-tests.el tests these commands with stubs.
 ;; lisp/freezeman/freezeman-live-tests.el tests them, and the Eglot
@@ -1006,6 +1064,7 @@ the application its development settings after it."
    ["Other"
     ("R" "Restore a database..." freezeman-podman-restore-menu)
     ("t" "Shell in dev (TRAMP)" freezeman-podman-dev-shell)
+    ("D" "psql in db (SQLi)" freezeman-podman-db-psql)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])
 
 ;; lisp/freezeman/freezeman-tests.el tests this menu.
