@@ -213,6 +213,30 @@ Use it in `podman-runner-tests--with-sh'."
                        '("ps" "-a" "--format" "{{.Names}}" "--filter"
                          "label=io.podman.compose.project=proj")))))))
 
+(ert-deftest podman-runner-tests-services ()
+  "podman-compose config --services gives the names, one on each line."
+  (podman-runner-tests--with-events
+    (let ((calls (cons nil nil))
+          (stack (podman-runner-tests--stack)))
+      (podman-runner-tests--with-ps '("db" "dev") "" calls
+        (should (equal (podman-runner-services stack) '("db" "dev")))
+        (should (equal (cdr calls)
+                       '("-f" "/srv/freezeman/c.yaml"
+                         "config" "--services")))))))
+
+(defun podman-runner-tests--fail-process (&rest _args)
+  "Stub of `call-process' that exits with status 1."
+  1)
+
+(ert-deftest podman-runner-tests-services-fail ()
+  "A failed podman-compose config is a `user-error'."
+  (podman-runner-tests--with-events
+    (let ((stack (podman-runner-tests--stack)))
+      (cl-letf (((symbol-function 'call-process)
+                 #'podman-runner-tests--fail-process)
+                ((symbol-function 'executable-find) (lambda (_program) "/bin/x")))
+        (should-error (podman-runner-services stack) :type 'user-error)))))
+
 (ert-deftest podman-runner-tests-service-container ()
   "The name comes from the labels of the project and of the service."
   (podman-runner-tests--with-events

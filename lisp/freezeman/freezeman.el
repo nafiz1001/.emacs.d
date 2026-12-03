@@ -242,9 +242,9 @@ They log the command and return its list of words.")
 ;; functions and the commands below in a dry run.
 (defun freezeman-podman--services ()
   "Return the service names of the current stack."
-  (if (eq freezeman-podman-stack 'prod)
-      '("db" "backend" "web")
-    '("db" "dev" "web-dev")))
+  (let* ((root (freezeman--root))
+         (stack (freezeman-podman--stack root)))
+    (podman-runner-services stack)))
 
 (defun freezeman-podman--stack (root)
   "Return the stack of the menu for the checkout ROOT.

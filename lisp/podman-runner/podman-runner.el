@@ -346,6 +346,18 @@ If ALL is non-nil, also return the stopped containers."
         (user-error "podman ps failed.  See the events buffer"))
       (split-string output "\n" t))))
 
+;; lisp/podman-runner/podman-runner-tests.el tests this function.
+(defun podman-runner-services (stack)
+  "Return the service names of the compose files of STACK."
+  (cl-check-type stack podman-runner-stack)
+  (let* ((command (podman-runner-compose stack "config" "--services"))
+         (result (podman-runner-run-sync command))
+         (status (car result))
+         (output (cdr result)))
+    (unless (eql status 0)
+      (user-error "podman-compose config failed.  See the events buffer"))
+    (split-string output "\n" t)))
+
 ;; lisp/podman-runner/podman-runner-tests.el tests the entries of this
 ;; function.  lisp/freezeman/freezeman-tests.el tests it for `dev'.
 (defun podman-runner-service-container (stack service)

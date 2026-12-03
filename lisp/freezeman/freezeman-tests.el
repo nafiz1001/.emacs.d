@@ -634,13 +634,28 @@ text of the checked buffer."
                     'dev "up" "-d" "--no-recreate")))))
 
 (ert-deftest freezeman-podman-tests-prod-stack ()
-  "The prod stack has no compose.emacs.yaml and has its own services."
+  "The prod stack has no compose.emacs.yaml."
   (freezeman-podman-tests--dry
     (let ((freezeman-podman-stack 'prod))
       (should (equal (freezeman-podman-up '("-d") nil)
-                     (freezeman-podman-tests--compose 'prod "up" "-d")))
-      (should (equal (freezeman-podman--services) '("db" "backend" "web"))))
-    (should (equal (freezeman-podman--services) '("db" "dev" "web-dev")))))
+                     (freezeman-podman-tests--compose 'prod "up" "-d"))))))
+
+(defun freezeman-podman-tests--stack-files (stack)
+  "Stub of `podman-runner-services'.  Return the files of STACK."
+  (podman-runner-stack-files stack))
+
+(ert-deftest freezeman-podman-tests-services ()
+  "The services come from the compose files of the current stack."
+  (freezeman-podman-tests--dry
+    (cl-letf (((symbol-function 'podman-runner-services)
+               #'freezeman-podman-tests--stack-files))
+      (should (equal (freezeman-podman--services)
+                     '("/srv/freezeman/oci/compose.prod.yaml"
+                       "/srv/freezeman/oci/compose.dev.yaml"
+                       "/x/compose.emacs.yaml")))
+      (let ((freezeman-podman-stack 'prod))
+        (should (equal (freezeman-podman--services)
+                       '("/srv/freezeman/oci/compose.prod.yaml")))))))
 
 (ert-deftest freezeman-podman-tests-toggle-stack ()
   (let ((freezeman-podman-stack 'dev))
