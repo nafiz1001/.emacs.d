@@ -41,7 +41,8 @@
 ;; Eglot sends host file names to the servers.  So the container must
 ;; mount the checkout at its host path: set CONTAINER_FMS_ROOT in
 ;; oci/.env to the absolute path of the checkout, then rebuild the
-;; images.  The servers (basedpyright-langserver and
+;; images.  The commands check this mount after they find or start
+;; `dev', and signal an error if it is missing.  The servers (basedpyright-langserver and
 ;; typescript-language-server) and eslint_d must be on the PATH of
 ;; `dev'.
 ;; compose.emacs.yaml adds them through a volume.  Install them with
@@ -298,9 +299,21 @@ In a dry run, start nothing and return the list of words."
 
 ;; lisp/freezeman/freezeman-tests.el tests this function.
 (defun freezeman--ensure-dev (root)
-  "Start the `dev' container of ROOT if it does not run."
+  "Start the `dev' container of ROOT if it does not run.
+Signal a `user-error' if `dev' does not mount ROOT at its host path."
   (let ((stack (freezeman--stack root)))
-    (podman-runner-ensure-service stack "dev")))
+    (podman-runner-ensure-service stack "dev")
+    ;; The commands give `dev' host file names: python.el temporary
+    ;; files, Eglot URIs, the TRAMP directory.  With the default
+    ;; CONTAINER_FMS_ROOT, they fail later with obscure errors.
+    ;; lisp/freezeman/freezeman-tests.el tests this check.
+    (let* ((check (podman-runner-exec stack :service "dev" :tty nil
+                                      :command (list "test" "-d" root)))
+           (result (podman-runner-run-sync check))
+           (status (car result)))
+      (unless (eql status 0)
+        (user-error "The Freezeman dev container does not mount the checkout at %s.  Set CONTAINER_FMS_ROOT in oci/.env to this path and recreate dev"
+                    root)))))
 
 (defun freezeman--dev-command (root &rest args)
   "Return the command that runs ARGS in `dev' of ROOT."

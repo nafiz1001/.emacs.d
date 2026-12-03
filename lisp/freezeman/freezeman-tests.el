@@ -36,6 +36,9 @@
 (defvar freezeman-tests--tools-status 0
   "Exit status of the stubbed check for the tools in `dev'.")
 
+(defvar freezeman-tests--mount-status 0
+  "Exit status of the stubbed check for the checkout in `dev'.")
+
 (defmacro freezeman-tests--with-checkout (marker &rest body)
   "Run BODY in a temporary git repo with a backend settings file.
 If MARKER is non-nil, the settings file contains the Freezeman marker.
@@ -62,8 +65,9 @@ Bind `root' to the directory name of the repo."
 `call-process' only record their calls.  `executable-find' finds every
 program.  The stubbed `call-process' prints
 `freezeman-tests--ps-output' for \"ps\", returns
-`freezeman-tests--up-status' for \"up\" and
-`freezeman-tests--tools-status' for the check of the tools.
+`freezeman-tests--up-status' for \"up\",
+`freezeman-tests--tools-status' for the check of the tools and
+`freezeman-tests--mount-status' for the check of the checkout.
 Bind `calls' to the list of (FUNCTION . ARGS) in call order, with
 `default-directory' at the call as the last element of ARGS for
 `async-shell-command' and `run-python'.  The stubbed `make-process'
@@ -86,6 +90,7 @@ empty."
                    ((seq-find (lambda (arg) (string-prefix-p "command -v" arg))
                               args)
                     freezeman-tests--tools-status)
+                   ((member "test" args) freezeman-tests--mount-status)
                    (t 0))))
                ((symbol-function 'make-process)
                 (lambda (&rest args)
@@ -249,8 +254,11 @@ A relative extra file is relative to the root."
   (let* ((freezeman-project-root "/srv/freezeman")
          (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
          (processes (freezeman-tests--calls-of 'call-process calls)))
-    (should (= (length processes) 1))
-    (should (member "ps" (car processes)))))
+    ;; ps, then the check of the checkout.
+    (should (= (length processes) 2))
+    (should (member "ps" (car processes)))
+    (should (equal (last (nth 1 processes) 5)
+                   '("-T" "dev" "test" "-d" "/srv/freezeman/")))))
 
 (ert-deftest freezeman-tests-dev-running-first-label ()
   "The service label can be the first label."
@@ -258,7 +266,26 @@ A relative extra file is relative to the root."
          (freezeman-tests--ps-output "running,com.docker.compose.service=dev,\n")
          (calls (freezeman-tests--with-stubs (freezeman-manage-runserver)))
          (processes (freezeman-tests--calls-of 'call-process calls)))
-    (should (= (length processes) 1))))
+    (should (= (length processes) 2))))
+
+(ert-deftest freezeman-tests-ensure-dev-mount ()
+  "If `dev' does not see the checkout, the commands stop before they run."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (freezeman-tests--mount-status 1)
+        (display-buffer-alist '((".*" display-buffer-no-window))))
+    (dolist (command '(freezeman-manage-runserver
+                       freezeman-npm-start
+                       freezeman-manage-shell))
+      ;; The macro returns no calls after an error, so keep a copy.
+      (let ((recorded nil))
+        (should-error
+         (freezeman-tests--with-stubs
+          (unwind-protect (funcall command)
+            (setq recorded (copy-sequence calls))))
+         :type 'user-error)
+        (should (freezeman-tests--calls-of 'call-process recorded))
+        (should-not (freezeman-tests--calls-of 'run-python recorded))
+        (should-not (freezeman-tests--calls-of 'async-shell-command recorded))))))
 
 (ert-deftest freezeman-tests-dev-not-running ()
   "If `dev' is stopped or absent, the commands run \"up\" before exec."
