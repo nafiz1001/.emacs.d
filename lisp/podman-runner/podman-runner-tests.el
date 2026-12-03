@@ -64,18 +64,25 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                        :files '("c.yaml") :project "freezeman"))
 
 (ert-deftest podman-runner-tests-command-words ()
-  (let* ((words '("podman-compose" "-f" "/a b/x.yaml" "-f" "/c.yaml"
-                  "up" "-d" "db"))
-         (compose (podman-runner--make-command :words words :workdir "/x/"))
+  "Words and strings are made from the parts of a command."
+  (let* ((compose (podman-runner--make-command
+                   :program "podman-compose" :files '("/a b/x.yaml" "/c.yaml")
+                   :args '("exec" "db" "sh" "-c" "ls -l") :workdir "/x/"))
          (volume (podman-runner--make-command
-                  :words '("podman" "volume" "rm" "x") :workdir "/x/")))
-    (should (equal (podman-runner--command-line '("a" "b c"))
-                   "a b\\ c"))
-    (should (equal (podman-runner--short-command words)
-                   "podman-compose up -d db"))
+                  :program "podman" :args '("volume" "rm" "x") :workdir "/x/")))
+    (should (equal (podman-runner-command-words compose)
+                   '("podman-compose" "-f" "/a b/x.yaml" "-f" "/c.yaml"
+                     "exec" "db" "sh" "-c" "ls -l")))
+    (should (equal (podman-runner-shell-command compose)
+                   (concat "podman-compose -f /a\\ b/x.yaml -f /c.yaml"
+                           " exec db sh -c ls\\ -l")))
+    (should (equal (podman-runner--headline compose)
+                   "podman-compose exec db sh -c ls\\ -l"))
     (should (equal (podman-runner-shell-command volume)
                    "podman volume rm x"))
-    (should (equal (podman-runner-subcommand compose) "up"))
+    (should (equal (podman-runner--headline volume)
+                   "podman volume rm x"))
+    (should (equal (podman-runner-subcommand compose) "exec db"))
     (should (equal (podman-runner-subcommand volume) "volume rm"))))
 
 (ert-deftest podman-runner-tests-stack-files ()
@@ -123,7 +130,8 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
 (ert-deftest podman-runner-tests-wrong-type ()
   "A function that needs a stack or a command rejects another argument."
   (let ((stack (podman-runner-tests--stack))
-        (command (podman-runner--make-command :words '("podman" "images")
+        (command (podman-runner--make-command :program "podman"
+                                              :args '("images")
                                               :workdir "/x/")))
     (should-error (podman-runner-run-sync stack)
                   :type 'wrong-type-argument)
@@ -307,8 +315,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
             (with-current-buffer command-buffer
               (comint-mode)
               (set-marker (process-mark target) (point-max)))
-            (process-put stderr 'podman-runner-root "/srv/freezeman/")
-            (process-put stderr 'podman-runner-short "podman-compose up -d x")
+            (let* ((stack (podman-runner-tests--stack))
+                   (command (podman-runner-compose stack "up" "-d" "x")))
+              (process-put stderr 'podman-runner-command command))
             (process-put stderr 'podman-runner-target target)
             (podman-runner--stderr-filter stderr "no such service: x\n")
             (let ((events (podman-runner-tests--events-text "freezeman"))
@@ -331,8 +340,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
            (stderr (make-pipe-process :name "pr-test-stderr" :noquery t)))
       (unwind-protect
           (progn
-            (process-put stderr 'podman-runner-root "/srv/freezeman/")
-            (process-put stderr 'podman-runner-short "eslint_d")
+            (let ((command (podman-runner--make-command
+                            :program "eslint_d" :workdir "/srv/freezeman/")))
+              (process-put stderr 'podman-runner-command command))
             (process-put stderr 'podman-runner-target target)
             (process-put stderr 'podman-runner-stderr-buffer stderr-buffer)
             (podman-runner--stderr-filter stderr "bad config\n")
@@ -357,7 +367,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
              ;; The process starts in the directory of the command.
              (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
              (command (podman-runner--make-command
-                       :words '("sh" "-c" "exit 0") :workdir workdir))
+                       :program "sh" :args '("-c" "exit 0") :workdir workdir))
              (process (podman-runner-run-process
                        command :buffer buffer
                        :type 'pipe :filter nil :quiet quiet
@@ -386,7 +396,8 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
              (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
              (name (file-name-nondirectory (directory-file-name workdir)))
              (command (podman-runner--make-command
-                       :words (list "sh" "-c" script) :workdir workdir))
+                       :program "sh" :args (list "-c" script)
+                       :workdir workdir))
              (process (podman-runner-run-process
                        command :buffer buffer
                        :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
@@ -441,11 +452,11 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
            (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
            (first (podman-runner--make-command
-                   :words '("sh" "-c" "echo first") :workdir root))
+                   :program "sh" :args '("-c" "echo first") :workdir root))
            (failing (podman-runner--make-command
-                     :words '("sh" "-c" "exit 3") :workdir root))
+                     :program "sh" :args '("-c" "exit 3") :workdir root))
            (never (podman-runner--make-command
-                   :words '("sh" "-c" "echo never") :workdir root))
+                   :program "sh" :args '("-c" "echo never") :workdir root))
            (steps (list (list :command first)
                         (list :command failing)
                         (list :command never)))

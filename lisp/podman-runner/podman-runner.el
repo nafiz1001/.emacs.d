@@ -86,10 +86,14 @@ files, in order) and PROJECT (compose project name)."
 (cl-defstruct (podman-runner-command
                (:constructor podman-runner--make-command)
                (:copier nil))
-  "A podman or podman-compose command.  WORDS is the full list of words.
+  "A podman or podman-compose command.
+PROGRAM is \"podman\" or \"podman-compose\".  FILES are the compose
+files (nil for podman).  ARGS are the subcommand and its arguments.
 WORKDIR is the host directory where it runs.  The events buffer of
-WORKDIR logs it."
-  words workdir)
+WORKDIR logs it.  The functions in \"Command text\" below turn a
+command into words or a string, only where Emacs or a person needs
+them."
+  program files args workdir)
 
 ;; lisp/podman-runner/podman-runner-tests.el tests the constructor, the
 ;; builders below and the type checks of the public functions.
@@ -107,65 +111,78 @@ the compose project."
     (podman-runner--make-stack :workdir directory :files absolute
                                :project project)))
 
-;;;; Command words
+;;;; Command text
 
-(defun podman-runner--short-words (words)
-  "Return WORDS without the \"-f FILE\" pairs after the program."
-  (let ((rest (cdr words))
-        (program (car words)))
-    (while (equal (car rest) "-f")
-      (setq rest (cddr rest)))
-    (cons program rest)))
+;; The examples below use this command, built from a stack with the
+;; compose file /app/a.yaml:
+;;
+;;   (podman-runner-exec stack :service "db" :command '("sh" "-c" "ls -l"))
 
-(defun podman-runner--command-line (words)
-  "Return WORDS quoted for a shell and joined with spaces."
-  (let ((quoted (mapcar #'shell-quote-argument words)))
-    (string-join quoted " ")))
+;; lisp/podman-runner/podman-runner-tests.el tests the functions of this
+;; section.
+(defun podman-runner-command-words (cmd)
+  "Return the list of words of CMD: the program, \"-f FILE\" pairs, args.
+`make-process', `call-process' and Eglot take this list.  Example:
 
-(defun podman-runner--short-command (words)
-  "Return the quoted command line of WORDS without the compose files."
-  (let ((short (podman-runner--short-words words)))
-    (podman-runner--command-line short)))
+  (\"podman-compose\" \"-f\" \"/app/a.yaml\" \"exec\" \"db\" \"sh\" \"-c\" \"ls -l\")"
+  (cl-check-type cmd podman-runner-command)
+  (let* ((program (podman-runner-command-program cmd))
+         (files (podman-runner-command-files cmd))
+         (file-args (mapcan (lambda (file) (list "-f" file)) files))
+         (args (podman-runner-command-args cmd)))
+    (append (list program) file-args args)))
 
 (defun podman-runner-shell-command (cmd)
-  "Return the words of the command CMD quoted for a shell."
-  (cl-check-type cmd podman-runner-command)
+  "Return the full command line of CMD, quoted for a shell.
+You can paste it into a terminal.  Example:
+
+  \"podman-compose -f /app/a.yaml exec db sh -c ls\\\\ -l\""
   (let ((words (podman-runner-command-words cmd)))
-    (podman-runner--command-line words)))
+    (mapconcat #'shell-quote-argument words " ")))
+
+(defun podman-runner--headline (cmd)
+  "Return the command line of CMD without the compose files, quoted.
+The log entries and the step headers name a command with it, because
+the compose files are the same in each command.  Example:
+
+  \"podman-compose exec db sh -c ls\\\\ -l\""
+  (let* ((program (podman-runner-command-program cmd))
+         (args (podman-runner-command-args cmd))
+         (words (cons program args)))
+    (mapconcat #'shell-quote-argument words " ")))
 
 (defun podman-runner-subcommand (cmd)
-  "Return the subcommand name of CMD, for example \"up\" or \"volume rm\"."
+  "Return the subcommand name of CMD, for example \"up\" or \"volume rm\".
+It is the first two arguments before an option.  Example: \"exec db\"."
   (cl-check-type cmd podman-runner-command)
-  (let* ((words (podman-runner-command-words cmd))
-         (short (podman-runner--short-words words))
-         (rest (cdr short))
+  (let* ((args (podman-runner-command-args cmd))
          (names (seq-take-while (lambda (word) (not (string-prefix-p "-" word)))
-                                rest))
+                                args))
          (first-names (seq-take names 2)))
     (string-join first-names " ")))
 
-(defun podman-runner--require-program (program)
-  "Signal a `user-error' if PROGRAM is not installed."
-  (unless (executable-find program)
-    (user-error "%s is not installed" program)))
+(defun podman-runner--require-program (cmd)
+  "Signal a `user-error' if the program of CMD is not installed."
+  (let ((program (podman-runner-command-program cmd)))
+    (unless (executable-find program)
+      (user-error "%s is not installed" program))))
 
 ;;;; Builders
 
 (defun podman-runner-compose (stack &rest args)
   "Return the command \"podman-compose -f FILE... ARGS\" of STACK."
   (cl-check-type stack podman-runner-stack)
-  (let* ((files (podman-runner-stack-files stack))
-         (file-args (mapcan (lambda (file) (list "-f" file)) files))
-         (words (append (list "podman-compose") file-args args))
-         (workdir (podman-runner-stack-workdir stack)))
-    (podman-runner--make-command :words words :workdir workdir)))
+  (let ((files (podman-runner-stack-files stack))
+        (workdir (podman-runner-stack-workdir stack)))
+    (podman-runner--make-command :program "podman-compose" :files files
+                                 :args args :workdir workdir)))
 
 (defun podman-runner-podman (stack &rest args)
   "Return the command \"podman ARGS\" in the working directory of STACK."
   (cl-check-type stack podman-runner-stack)
-  (let ((words (cons "podman" args))
-        (workdir (podman-runner-stack-workdir stack)))
-    (podman-runner--make-command :words words :workdir workdir)))
+  (let ((workdir (podman-runner-stack-workdir stack)))
+    (podman-runner--make-command :program "podman" :args args
+                                 :workdir workdir)))
 
 (cl-defun podman-runner-exec (stack &key service command (tty t)
                                     container-workdir)
@@ -260,15 +277,15 @@ The entry has the line \"[KIND] TIME HEADLINE\" and then BODY."
   "Run CMD with `call-process'.  Return (STATUS . OUTPUT).
 Log the call and its standard error in the events buffer."
   (cl-check-type cmd podman-runner-command)
+  (podman-runner--require-program cmd)
   (let* ((words (podman-runner-command-words cmd))
          (workdir (podman-runner-command-workdir cmd))
          (program (car words))
          (args (cdr words)))
-    (podman-runner--require-program program)
     (let* ((default-directory workdir)
            (stderr-file (make-temp-file "podman-runner-stderr"))
            (destination (list t stderr-file))
-           (short (podman-runner--short-command words))
+           (short (podman-runner--headline cmd))
            status output stderr)
       (unwind-protect
           (progn
@@ -356,7 +373,7 @@ while it runs.  Emacs waits for \"up\" to end."
              (workdir (podman-runner-stack-workdir stack))
              (program (car up-words))
              (args (cdr up-words))
-             (short (podman-runner--short-command up-words))
+             (short (podman-runner--headline up-command))
              (events (podman-runner--events-buffer workdir))
              (window (display-buffer events))
              status)
@@ -389,13 +406,12 @@ while it runs.  Emacs waits for \"up\" to end."
 Return the words of CMD.  DETAIL is the text of the headline, for
 example the name of the stack."
   (cl-check-type cmd podman-runner-command)
-  (let* ((words (podman-runner-command-words cmd))
-         (workdir (podman-runner-command-workdir cmd))
-         (line (podman-runner--command-line words))
-         (headline (string-trim (or detail ""))))
+  (let ((workdir (podman-runner-command-workdir cmd))
+        (line (podman-runner-shell-command cmd))
+        (headline (string-trim (or detail ""))))
     (message "%s" line)
     (podman-runner--log workdir "dry run" headline line)
-    words))
+    (podman-runner-command-words cmd)))
 
 (defun podman-runner--show (process string)
   "Insert STRING in the buffer of PROCESS, at the end of the output.
@@ -418,11 +434,12 @@ in the buffer.  So insert the text at the end of the buffer."
 PROCESS is the pipe process that receives the standard error.  If it
 has a stderr buffer, add STRING to that buffer.  Else add STRING to the
 buffer of the command."
-  (let ((root (process-get process 'podman-runner-root))
-        (short (process-get process 'podman-runner-short))
-        (target (process-get process 'podman-runner-target))
-        (stderr-buffer (process-get process 'podman-runner-stderr-buffer)))
-    (podman-runner--log root "stderr" short string)
+  (let* ((command (process-get process 'podman-runner-command))
+         (workdir (podman-runner-command-workdir command))
+         (headline (podman-runner--headline command))
+         (target (process-get process 'podman-runner-target))
+         (stderr-buffer (process-get process 'podman-runner-stderr-buffer)))
+    (podman-runner--log workdir "stderr" headline string)
     (cond
      ((buffer-live-p stderr-buffer)
       (with-current-buffer stderr-buffer
@@ -446,18 +463,16 @@ not to BUFFER.  If QUIET is non-nil, `podman-runner-finish' does not add
 a status line to BUFFER."
   (cl-check-type cmd podman-runner-command)
   (cl-check-type buffer (or buffer string))
-  (let* ((words (podman-runner-command-words cmd))
-         (workdir (podman-runner-command-workdir cmd))
-         (program (car words))
-         (short (podman-runner--short-command words))
-         (output (get-buffer-create buffer)))
-    (podman-runner--require-program program)
+  (podman-runner--require-program cmd)
+  (let ((workdir (podman-runner-command-workdir cmd))
+        (output (get-buffer-create buffer)))
     (let* ((stderr (make-pipe-process
                     :name "podman-runner-stderr"
                     :noquery t
                     :filter #'podman-runner--stderr-filter))
            ;; The process starts in the directory of the command.
            (default-directory workdir)
+           (words (podman-runner-command-words cmd))
            (process (condition-case err
                         (make-process
                          :name "podman-runner"
@@ -474,12 +489,10 @@ a status line to BUFFER."
                       (error
                        (delete-process stderr)
                        (signal (car err) (cdr err))))))
-      (process-put stderr 'podman-runner-root workdir)
-      (process-put stderr 'podman-runner-short short)
+      (process-put stderr 'podman-runner-command cmd)
       (process-put stderr 'podman-runner-target process)
       (process-put stderr 'podman-runner-stderr-buffer stderr-buffer)
-      (process-put process 'podman-runner-root workdir)
-      (process-put process 'podman-runner-short short)
+      (process-put process 'podman-runner-command cmd)
       (process-put process 'podman-runner-stderr stderr)
       (process-put process 'podman-runner-quiet quiet)
       ;; As `comint-exec' does: the output goes after the text that the
@@ -497,8 +510,9 @@ If PROCESS is quiet, do not show it, and log it only if its exit
 status is not 0 or 1.  Return the exit status, or nil if a signal
 ended PROCESS.  Call this first in a sentinel.  Then the standard
 error is complete."
-  (let* ((root (process-get process 'podman-runner-root))
-         (short (process-get process 'podman-runner-short))
+  (let* ((command (process-get process 'podman-runner-command))
+         (workdir (podman-runner-command-workdir command))
+         (short (podman-runner--headline command))
          (stderr (process-get process 'podman-runner-stderr))
          (quiet (process-get process 'podman-runner-quiet))
          (code (process-exit-status process))
@@ -518,7 +532,7 @@ error is complete."
       (accept-process-output stderr 0)
       (delete-process stderr))
     (when (or (not quiet) failed)
-      (podman-runner--log root kind short))
+      (podman-runner--log workdir kind short))
     (unless quiet
       (podman-runner--show process line))
     (and (not signaled) code)))
@@ -549,9 +563,8 @@ If a process of the buffer runs, ask the user to kill it."
   "Log the start of CMD with its output in BUFFER.
 DETAIL is the text before the directory in the headline, for example
 the name of the stack."
-  (let* ((words (podman-runner-command-words cmd))
-         (workdir (podman-runner-command-workdir cmd))
-         (line (podman-runner--command-line words))
+  (let* ((workdir (podman-runner-command-workdir cmd))
+         (line (podman-runner-shell-command cmd))
          (name (buffer-name buffer))
          (untrimmed (format "%s %s" (or detail "") workdir))
          (headline (string-trim untrimmed))
@@ -567,12 +580,10 @@ the sentinel of the process.  The default logs the end.  DISPLAY is a
 function that shows the buffer after the start, or nil."
   (cl-check-type cmd podman-runner-command)
   (cl-check-type buffer string)
-  (let* ((words (podman-runner-command-words cmd))
-         (workdir (podman-runner-command-workdir cmd))
-         (program (car words))
-         (end-sentinel (or sentinel #'podman-runner--sentinel)))
+  (let ((workdir (podman-runner-command-workdir cmd))
+        (end-sentinel (or sentinel #'podman-runner--sentinel)))
     ;; Before the buffer is prepared: an error must not kill a process.
-    (podman-runner--require-program program)
+    (podman-runner--require-program cmd)
     (let ((output (podman-runner--prepare-buffer buffer workdir)))
       (podman-runner--log-start cmd output detail)
       (let ((process (podman-runner-run-process
@@ -616,13 +627,12 @@ step with :retry."
   (when (buffer-live-p buffer)
     (let* ((step (car steps))
            (command (plist-get step :command))
-           (words (podman-runner-command-words command))
            (workdir (podman-runner-command-workdir command))
            (stdin-file (plist-get step :stdin-file))
            (retry (plist-get step :retry))
-           (line (podman-runner--command-line words))
+           (line (podman-runner-shell-command command))
            (command-line (concat line "\n"))
-           (short (podman-runner--short-command words))
+           (short (podman-runner--headline command))
            (kind (if (> tries 1)
                      (format "retry %d/%d" tries retry)
                    (format "step %d/%d" index total)))
@@ -690,9 +700,7 @@ Return STEPS."
   (dolist (step steps)
     (let ((command (plist-get step :command)))
       (cl-check-type command podman-runner-command)
-      (let* ((words (podman-runner-command-words command))
-             (program (car words)))
-        (podman-runner--require-program program))))
+      (podman-runner--require-program command)))
   (let* ((first-command (plist-get (car steps) :command))
          (workdir (podman-runner-command-workdir first-command))
          (output (podman-runner--prepare-buffer buffer workdir))
