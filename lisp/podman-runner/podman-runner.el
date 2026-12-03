@@ -553,7 +553,8 @@ the name of the stack."
          (workdir (podman-runner-command-workdir cmd))
          (line (podman-runner--command-line words))
          (name (buffer-name buffer))
-         (headline (string-trim (format "%s %s" (or detail "") workdir)))
+         (untrimmed (format "%s %s" (or detail "") workdir))
+         (headline (string-trim untrimmed))
          (body (format "%s\nOutput in %s\n" line name)))
     (podman-runner--log workdir "start" headline body)))
 

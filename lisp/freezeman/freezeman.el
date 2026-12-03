@@ -816,7 +816,7 @@ If CONTAINERS is nil, use all running containers of the project."
   (let* ((root (freezeman--root))
          (stack (freezeman-podman--stack root))
          (running (unless containers
-                   (podman-runner-project-containers stack)))
+                    (podman-runner-project-containers stack)))
          (chosen (or containers running))
          (args (append '("logs" "-f" "--names" "--color") chosen)))
     (unless chosen
