@@ -58,6 +58,27 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                ((symbol-function 'executable-find) (lambda (_program) "/bin/x")))
        ,@body)))
 
+(defun podman-runner-tests--sh-program (_cmd)
+  "Return \"sh\", the program of each command in `podman-runner-tests--with-sh'."
+  "sh")
+
+;; A command type gives the program podman or podman-compose.  The
+;; process tests run sh, so that they need no podman.  One stub of
+;; `podman-runner--program' gives the words, the headline and the program
+;; check.  The stub covers the whole body, because the sentinels run
+;; while the test waits for the process.
+(defmacro podman-runner-tests--with-sh (&rest body)
+  "Run BODY where the program of each command is sh."
+  (declare (indent 0))
+  `(cl-letf (((symbol-function 'podman-runner--program)
+              #'podman-runner-tests--sh-program))
+     ,@body))
+
+(defun podman-runner-tests--sh-command (workdir &rest args)
+  "Return a command that runs \"sh ARGS\" in WORKDIR.
+Use it in `podman-runner-tests--with-sh'."
+  (podman-runner--make-podman-command :args args :workdir workdir))
+
 (defun podman-runner-tests--stack (&optional workdir)
   "Return a stack in WORKDIR (default /srv/freezeman/) with one file."
   (podman-runner-stack :workdir (or workdir "/srv/freezeman/")
@@ -65,11 +86,11 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
 
 (ert-deftest podman-runner-tests-command-words ()
   "Words and strings are made from the parts of a command."
-  (let* ((compose (podman-runner--make-command
-                   :program "podman-compose" :files '("/a b/x.yaml" "/c.yaml")
+  (let* ((compose (podman-runner--make-compose-command
+                   :files '("/a b/x.yaml" "/c.yaml")
                    :args '("exec" "db" "sh" "-c" "ls -l") :workdir "/x/"))
-         (volume (podman-runner--make-command
-                  :program "podman" :args '("volume" "rm" "x") :workdir "/x/")))
+         (volume (podman-runner--make-podman-command
+                  :args '("volume" "rm" "x") :workdir "/x/")))
     (should (equal (podman-runner-command-words compose)
                    '("podman-compose" "-f" "/a b/x.yaml" "-f" "/c.yaml"
                      "exec" "db" "sh" "-c" "ls -l")))
@@ -101,7 +122,13 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                                      :files '("a.yaml" "/opt/b.yaml")))
          (compose (podman-runner-compose stack "up" "-d" "db"))
          (podman (podman-runner-podman stack "images")))
+    (should (podman-runner-compose-command-p compose))
+    (should (podman-runner-podman-command-p podman))
+    (should-not (podman-runner-compose-command-p podman))
     (should (podman-runner-command-p compose))
+    (should (podman-runner-command-p podman))
+    ;; Only the subtypes are made.
+    (should-not (fboundp 'make-podman-runner-command))
     (should (equal (podman-runner-command-words compose)
                    '("podman-compose" "-f" "/srv/x/a.yaml" "-f" "/opt/b.yaml"
                      "up" "-d" "db")))
@@ -130,9 +157,8 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
 (ert-deftest podman-runner-tests-wrong-type ()
   "A function that needs a stack or a command rejects another argument."
   (let ((stack (podman-runner-tests--stack))
-        (command (podman-runner--make-command :program "podman"
-                                              :args '("images")
-                                              :workdir "/x/")))
+        (command (podman-runner--make-podman-command :args '("images")
+                                                     :workdir "/x/")))
     (should-error (podman-runner-run-sync stack)
                   :type 'wrong-type-argument)
     (should-error (podman-runner-run-sync '("podman" "images"))
@@ -340,8 +366,8 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
            (stderr (make-pipe-process :name "pr-test-stderr" :noquery t)))
       (unwind-protect
           (progn
-            (let ((command (podman-runner--make-command
-                            :program "eslint_d" :workdir "/srv/freezeman/")))
+            (let ((command (podman-runner--make-podman-command
+                            :args '("logs") :workdir "/srv/freezeman/")))
               (process-put stderr 'podman-runner-command command))
             (process-put stderr 'podman-runner-target target)
             (process-put stderr 'podman-runner-stderr-buffer stderr-buffer)
@@ -351,7 +377,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
             (should (string-empty-p
                      (with-current-buffer command-buffer (buffer-string))))
             (let ((events (podman-runner-tests--events-text "freezeman")))
-              (should (string-match-p "^\\[stderr\\] [0-9:.]+ eslint_d\nbad config\n"
+              (should (string-match-p "^\\[stderr\\] [0-9:.]+ podman logs\nbad config\n"
                                       events))))
         (delete-process stderr)
         (delete-process target)
@@ -362,59 +388,59 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
   "A quiet process gets no status line in its buffer."
   (skip-unless (executable-find "sh"))
   (podman-runner-tests--with-events
-    (dolist (quiet '(t nil))
-      (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
-             ;; The process starts in the directory of the command.
-             (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
-             (command (podman-runner--make-command
-                       :program "sh" :args '("-c" "exit 0") :workdir workdir))
-             (process (podman-runner-run-process
-                       command :buffer buffer
-                       :type 'pipe :filter nil :quiet quiet
-                       ;; Without a sentinel, Emacs adds its own line.
-                       :sentinel #'ignore)))
-        (unwind-protect
-            (progn
-              (while (process-live-p process)
-                (accept-process-output process 0.1))
-              (should (eql (podman-runner-finish process) 0))
-              (with-current-buffer buffer
-                (if quiet
-                    (should (string-empty-p (buffer-string)))
-                  (should (string-match-p "Process finished"
-                                          (buffer-string))))))
-          (kill-buffer buffer)
-          (delete-directory workdir t))))))
+    (podman-runner-tests--with-sh
+      (dolist (quiet '(t nil))
+        (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
+               ;; The process starts in the directory of the command.
+               (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
+               (command (podman-runner-tests--sh-command
+                         workdir "-c" "exit 0"))
+               (process (podman-runner-run-process
+                         command :buffer buffer
+                         :type 'pipe :filter nil :quiet quiet
+                         ;; Without a sentinel, Emacs adds its own line.
+                         :sentinel #'ignore)))
+          (unwind-protect
+              (progn
+                (while (process-live-p process)
+                  (accept-process-output process 0.1))
+                (should (eql (podman-runner-finish process) 0))
+                (with-current-buffer buffer
+                  (if quiet
+                      (should (string-empty-p (buffer-string)))
+                    (should (string-match-p "Process finished"
+                                            (buffer-string))))))
+            (kill-buffer buffer)
+            (delete-directory workdir t)))))))
 
 (ert-deftest podman-runner-tests-finish-quiet-log ()
   "A quiet process is logged only if it exits with a status other than 0 or 1."
   (skip-unless (executable-find "sh"))
   (pcase-dolist (`(,code . ,logged) '((0 . nil) (1 . nil) (2 . t)))
     (podman-runner-tests--with-events
-      (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
-             (script (format "exit %d" code))
-             (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
-             (name (file-name-nondirectory (directory-file-name workdir)))
-             (command (podman-runner--make-command
-                       :program "sh" :args (list "-c" script)
-                       :workdir workdir))
-             (process (podman-runner-run-process
-                       command :buffer buffer
-                       :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
-        (unwind-protect
-            (progn
-              (while (process-live-p process)
-                (accept-process-output process 0.1))
-              (podman-runner-finish process)
-              ;; With no entry, the events buffer does not exist.
-              (if logged
-                  (let ((events (podman-runner-tests--events-text name))
-                        (entry (format "^\\[exit %d\\] " code)))
-                    (should (string-match-p entry events)))
-                (should-not (get-buffer
-                             (format "*podman-runner events: %s*" name)))))
-          (kill-buffer buffer)
-          (delete-directory workdir t))))))
+      (podman-runner-tests--with-sh
+        (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
+               (script (format "exit %d" code))
+               (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
+               (name (file-name-nondirectory (directory-file-name workdir)))
+               (command (podman-runner-tests--sh-command workdir "-c" script))
+               (process (podman-runner-run-process
+                         command :buffer buffer
+                         :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
+          (unwind-protect
+              (progn
+                (while (process-live-p process)
+                  (accept-process-output process 0.1))
+                (podman-runner-finish process)
+                ;; With no entry, the events buffer does not exist.
+                (if logged
+                    (let ((events (podman-runner-tests--events-text name))
+                          (entry (format "^\\[exit %d\\] " code)))
+                      (should (string-match-p entry events)))
+                  (should-not (get-buffer
+                               (format "*podman-runner events: %s*" name)))))
+            (kill-buffer buffer)
+            (delete-directory workdir t)))))))
 
 (ert-deftest podman-runner-tests-send-chunk ()
   "The backup goes to the process in chunks, then the standard input closes."
@@ -449,45 +475,43 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
   "The chain stops at the first step that fails and logs it."
   (skip-unless (executable-find "sh"))
   (podman-runner-tests--with-events
-    (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
-           (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
-           (first (podman-runner--make-command
-                   :program "sh" :args '("-c" "echo first") :workdir root))
-           (failing (podman-runner--make-command
-                     :program "sh" :args '("-c" "exit 3") :workdir root))
-           (never (podman-runner--make-command
-                   :program "sh" :args '("-c" "echo never") :workdir root))
-           (steps (list (list :command first)
-                        (list :command failing)
-                        (list :command never)))
-           (name "*podman-runner-tests-steps*")
-           (root-name (file-name-nondirectory (directory-file-name root))))
-      (unwind-protect
-          (progn
-            (should (equal (podman-runner-run-steps steps :buffer name
-                                                    :label "Test")
-                           steps))
-            (with-timeout (30 (error "The steps did not stop"))
-              (while (not (let ((buffer (get-buffer
-                                         (format "*podman-runner events: %s*"
-                                                 root-name))))
-                            (and buffer
-                                 (with-current-buffer buffer
-                                   (string-match-p "\\[steps failed\\]"
-                                                   (buffer-string))))))
-                (accept-process-output nil 0.1)))
-            (let ((events (podman-runner-tests--events-text root-name))
-                  (output (with-current-buffer name (buffer-string))))
-              (should (string-match-p "^\\[step 1/3\\]" events))
-              (should (string-match-p "^\\[step 2/3\\]" events))
-              (should-not (string-match-p "^\\[step 3/3\\]" events))
-              (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
-                                      events))
-              (should (string-match-p "first" output))
-              (should-not (string-match-p "never" output))))
-        (delete-directory root t)
-        (let ((kill-buffer-query-functions nil))
-          (kill-buffer name))))))
+    (podman-runner-tests--with-sh
+      (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
+             (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
+             (first (podman-runner-tests--sh-command root "-c" "echo first"))
+             (failing (podman-runner-tests--sh-command root "-c" "exit 3"))
+             (never (podman-runner-tests--sh-command root "-c" "echo never"))
+             (steps (list (list :command first)
+                          (list :command failing)
+                          (list :command never)))
+             (name "*podman-runner-tests-steps*")
+             (root-name (file-name-nondirectory (directory-file-name root))))
+        (unwind-protect
+            (progn
+              (should (equal (podman-runner-run-steps steps :buffer name
+                                                      :label "Test")
+                             steps))
+              (with-timeout (30 (error "The steps did not stop"))
+                (while (not (let ((buffer (get-buffer
+                                           (format "*podman-runner events: %s*"
+                                                   root-name))))
+                              (and buffer
+                                   (with-current-buffer buffer
+                                     (string-match-p "\\[steps failed\\]"
+                                                     (buffer-string))))))
+                  (accept-process-output nil 0.1)))
+              (let ((events (podman-runner-tests--events-text root-name))
+                    (output (with-current-buffer name (buffer-string))))
+                (should (string-match-p "^\\[step 1/3\\]" events))
+                (should (string-match-p "^\\[step 2/3\\]" events))
+                (should-not (string-match-p "^\\[step 3/3\\]" events))
+                (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
+                                        events))
+                (should (string-match-p "first" output))
+                (should-not (string-match-p "never" output))))
+          (delete-directory root t)
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer name)))))))
 
 (ert-deftest podman-runner-tests-tramp-shell ()
   "The shell runs bash in the directory of the container."

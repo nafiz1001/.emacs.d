@@ -12,9 +12,12 @@
 ;; - A stack (`podman-runner-stack') holds the working directory, the
 ;;   compose files and the compose project name.  The caller makes it one
 ;;   time.
-;; - A command (`podman-runner-command') is the list of words of one
-;;   podman or podman-compose command and the directory where it runs.
-;;   No shell reads the words.
+;; - A command (`podman-runner-command') holds the arguments of one
+;;   command and the directory where it runs.  Its type gives the
+;;   program: `podman-runner-podman-command' or
+;;   `podman-runner-compose-command', which also holds the compose files.
+;;   A command becomes a list of words only when it runs.  No shell reads
+;;   the words.
 ;;
 ;; Example:
 ;;
@@ -84,16 +87,29 @@ files, in order) and PROJECT (compose project name)."
   workdir files project)
 
 (cl-defstruct (podman-runner-command
-               (:constructor podman-runner--make-command)
+               ;; Only the subtypes below are made.  The subtype gives
+               ;; the program.
+               (:constructor nil)
                (:copier nil))
-  "A podman or podman-compose command.
-PROGRAM is \"podman\" or \"podman-compose\".  FILES are the compose
-files (nil for podman).  ARGS are the subcommand and its arguments.
-WORKDIR is the host directory where it runs.  The events buffer of
-WORKDIR logs it.  The functions in \"Command text\" below turn a
-command into words or a string, only where Emacs or a person needs
-them."
-  program files args workdir)
+  "A command of podman-runner.
+ARGS are the subcommand and its arguments.  WORKDIR is the host
+directory where it runs.  The events buffer of WORKDIR logs it.  The
+functions in \"Command text\" below turn a command into words or a
+string, only where Emacs or a person needs them."
+  args workdir)
+
+(cl-defstruct (podman-runner-podman-command
+               (:include podman-runner-command)
+               (:constructor podman-runner--make-podman-command)
+               (:copier nil))
+  "A podman command.")
+
+(cl-defstruct (podman-runner-compose-command
+               (:include podman-runner-command)
+               (:constructor podman-runner--make-compose-command)
+               (:copier nil))
+  "A podman-compose command.  FILES are the compose files, in order."
+  files)
 
 ;; lisp/podman-runner/podman-runner-tests.el tests the constructor, the
 ;; builders below and the type checks of the public functions.
@@ -119,15 +135,25 @@ the compose project."
 ;;   (podman-runner-exec stack :service "db" :command '("sh" "-c" "ls -l"))
 
 ;; lisp/podman-runner/podman-runner-tests.el tests the functions of this
-;; section.
+;; section.  Its process tests stub `podman-runner--program'.
+(defun podman-runner--program (cmd)
+  "Return the program of CMD: \"podman\" or \"podman-compose\"."
+  (cl-etypecase cmd
+    (podman-runner-compose-command "podman-compose")
+    (podman-runner-podman-command "podman")))
+
 (defun podman-runner-command-words (cmd)
   "Return the list of words of CMD: the program, \"-f FILE\" pairs, args.
-`make-process', `call-process' and Eglot take this list.  Example:
+Only a compose command has \"-f FILE\" pairs.  `make-process',
+`call-process' and Eglot take this list.  Example:
 
   (\"podman-compose\" \"-f\" \"/app/a.yaml\" \"exec\" \"db\" \"sh\" \"-c\" \"ls -l\")"
   (cl-check-type cmd podman-runner-command)
-  (let* ((program (podman-runner-command-program cmd))
-         (files (podman-runner-command-files cmd))
+  (let* ((program (podman-runner--program cmd))
+         (files (cl-etypecase cmd
+                  (podman-runner-compose-command
+                   (podman-runner-compose-command-files cmd))
+                  (podman-runner-podman-command nil)))
          (file-args (mapcan (lambda (file) (list "-f" file)) files))
          (args (podman-runner-command-args cmd)))
     (append (list program) file-args args)))
@@ -146,7 +172,7 @@ The log entries and the step headers name a command with it, because
 the compose files are the same in each command.  Example:
 
   \"podman-compose exec db sh -c ls\\\\ -l\""
-  (let* ((program (podman-runner-command-program cmd))
+  (let* ((program (podman-runner--program cmd))
          (args (podman-runner-command-args cmd))
          (words (cons program args)))
     (mapconcat #'shell-quote-argument words " ")))
@@ -163,7 +189,7 @@ It is the first two arguments before an option.  Example: \"exec db\"."
 
 (defun podman-runner--require-program (cmd)
   "Signal a `user-error' if the program of CMD is not installed."
-  (let ((program (podman-runner-command-program cmd)))
+  (let ((program (podman-runner--program cmd)))
     (unless (executable-find program)
       (user-error "%s is not installed" program))))
 
@@ -174,15 +200,14 @@ It is the first two arguments before an option.  Example: \"exec db\"."
   (cl-check-type stack podman-runner-stack)
   (let ((files (podman-runner-stack-files stack))
         (workdir (podman-runner-stack-workdir stack)))
-    (podman-runner--make-command :program "podman-compose" :files files
-                                 :args args :workdir workdir)))
+    (podman-runner--make-compose-command :files files :args args
+                                         :workdir workdir)))
 
 (defun podman-runner-podman (stack &rest args)
   "Return the command \"podman ARGS\" in the working directory of STACK."
   (cl-check-type stack podman-runner-stack)
   (let ((workdir (podman-runner-stack-workdir stack)))
-    (podman-runner--make-command :program "podman" :args args
-                                 :workdir workdir)))
+    (podman-runner--make-podman-command :args args :workdir workdir)))
 
 (cl-defun podman-runner-exec (stack &key service command (tty t)
                                     container-workdir)
