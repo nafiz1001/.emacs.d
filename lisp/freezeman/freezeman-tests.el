@@ -146,17 +146,21 @@ empty."
     (let ((freezeman-project-root "/srv/freezeman"))
       (should (equal (freezeman--root) "/srv/freezeman/")))))
 
-(ert-deftest freezeman-tests-compose-args ()
+(ert-deftest freezeman-tests-stack-files ()
   "The extra files follow the files of the checkout, in order.
 A relative extra file is relative to the root."
-  (let ((base '("-f" "/srv/freezeman/oci/compose.prod.yaml"
-                "-f" "/srv/freezeman/oci/compose.dev.yaml")))
-    (let ((freezeman-compose-extra-files nil))
-      (should (equal (freezeman--compose-args "/srv/freezeman/") base)))
-    (let ((freezeman-compose-extra-files '("/opt/a.yaml" "oci/b.yaml")))
-      (should (equal (freezeman--compose-args "/srv/freezeman/")
-                     (append base '("-f" "/opt/a.yaml"
-                                    "-f" "/srv/freezeman/oci/b.yaml")))))))
+  (let ((base '("/srv/freezeman/oci/compose.prod.yaml"
+                "/srv/freezeman/oci/compose.dev.yaml")))
+    (let* ((freezeman-compose-extra-files nil)
+           (stack (freezeman--stack "/srv/freezeman/")))
+      (should (equal (podman-runner-stack-files stack) base))
+      (should (equal (podman-runner-stack-workdir stack) "/srv/freezeman/"))
+      (should (equal (podman-runner-stack-project stack) "freezeman")))
+    (let* ((freezeman-compose-extra-files '("/opt/a.yaml" "oci/b.yaml"))
+           (stack (freezeman--stack "/srv/freezeman/")))
+      (should (equal (podman-runner-stack-files stack)
+                     (append base '("/opt/a.yaml"
+                                    "/srv/freezeman/oci/b.yaml")))))))
 
 (ert-deftest freezeman-tests-compose-default-file ()
   "The default extra file is compose.emacs.yaml of the package."
@@ -668,7 +672,7 @@ their command."
         (shell-calls nil))
     (unwind-protect
         (cl-letf (((symbol-function 'podman-runner-service-container)
-                   (lambda (_root _project _service) "freezeman_dev_1"))
+                   (lambda (_stack _service) "freezeman_dev_1"))
                   ((symbol-function 'shell)
                    (lambda (buffer program)
                      (let ((directory (buffer-local-value 'default-directory
@@ -769,7 +773,10 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
 (ert-deftest freezeman-podman-tests-restore-steps ()
   (freezeman-podman-tests--dry
     (let* ((steps (freezeman-podman-restore "/b/prod.pgsql.gz" t t))
-           (words (mapcar (lambda (step) (plist-get step :words)) steps))
+           (words (mapcar (lambda (step)
+                            (podman-runner-command-words
+                             (plist-get step :command)))
+                          steps))
            (compose (freezeman-podman-tests--compose 'dev)))
       (should (= (length steps) 8))
       (should (equal (nth 0 words) (append compose '("down"))))
@@ -797,11 +804,13 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
   (freezeman-podman-tests--dry
     (should (= (length (freezeman-podman-restore "/b/x.pgsql.gz" nil nil)) 6))
     (let* ((steps (freezeman-podman-restore "/b/x.pgsql.gz" t nil))
-           (last-words (plist-get (car (last steps)) :words)))
+           (last-command (plist-get (car (last steps)) :command))
+           (last-words (podman-runner-command-words last-command)))
       (should (= (length steps) 7))
       (should (string-match-p "migrate" (car (last last-words)))))
     (let* ((steps (freezeman-podman-restore "/b/x.pgsql.gz" nil t))
-           (last-words (plist-get (car (last steps)) :words)))
+           (last-command (plist-get (car (last steps)) :command))
+           (last-words (podman-runner-command-words last-command)))
       (should (= (length steps) 7))
       (should (string-match-p "ALTER ROLE" (car (last last-words)))))))
 
