@@ -378,6 +378,46 @@
                                        (buffer-string)))))
       (delete-directory root t))))
 
+;;;; Tool command
+
+(ert-deftest xlsx-diff-test-tool-command-devshell ()
+  (should (equal '("python3" "/s/t.py" "/w/a.xlsx")
+                 (xlsx-diff-tool-command 'on "/s/t.py" nil "/w/a.xlsx")))
+  (should (equal '("python3" "/s/t.py" "--by-column" "/w/a.xlsx")
+                 (xlsx-diff-tool-command 'on "/s/t.py" t "/w/a.xlsx"))))
+
+(ert-deftest xlsx-diff-test-tool-command-uv ()
+  (should (equal '("uv" "run" "/s/t.py" "/w/a.xlsx")
+                 (xlsx-diff-tool-command nil "/s/t.py" nil "/w/a.xlsx")))
+  (should (equal '("uv" "run" "/s/t.py" "--by-column" "/w/a.xlsx")
+                 (xlsx-diff-tool-command 'none "/s/t.py" t "/w/a.xlsx"))))
+
+(ert-deftest xlsx-diff-test-tool-command-errors ()
+  (should-error (xlsx-diff-tool-command 'denied "/s/t.py" nil "/w/a.xlsx")
+                :type 'xlsx-diff-env-denied)
+  (should-error (xlsx-diff-tool-command 'error "/s/t.py" nil "/w/a.xlsx")
+                :type 'xlsx-diff-env-failed)
+  (should-error (xlsx-diff-tool-command 'running "/s/t.py" nil "/w/a.xlsx")))
+
+(ert-deftest xlsx-diff-test-root-has-flake ()
+  (should xlsx-diff--root)
+  (let ((flake (expand-file-name "flake.nix" xlsx-diff--root)))
+    (should (file-exists-p flake))))
+
+(ert-deftest xlsx-diff-test-no-devshell-without-nix ()
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (program &optional _remote)
+               (unless (equal program "nix")
+                 (concat "/bin/" program)))))
+    (should-not (xlsx-diff--use-devshell-p))))
+
+(ert-deftest xlsx-diff-test-controller-tool-command-errors ()
+  (should-error (xlsx-diff--tool-command 'denied "/w/a.xlsx") :type 'user-error)
+  (should-error (xlsx-diff--tool-command 'error "/w/a.xlsx") :type 'user-error)
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (_program &optional _remote) nil)))
+    (should-error (xlsx-diff--tool-command nil "/w/a.xlsx") :type 'user-error)))
+
 (provide 'xlsx-diff-tests)
 
 ;;; xlsx-diff-tests.el ends here

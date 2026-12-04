@@ -8,10 +8,15 @@
 ;; new value side by side.  It draws no grid.
 ;;
 ;; The Python tool `xlsx_textconv.py' (next to this file) prints one line
-;; for each cell, merge, validation and name.  `uv run' starts it, and
-;; the PEP 723 header of the script gives it openpyxl, so no virtual
-;; environment is needed.  Each line has a unique key, so the Model
-;; compares the two dumps by key and needs no `diff' program.
+;; for each cell, merge, validation and name.  If `nix' and `direnv'
+;; exist and the envrc package is installed, the tool runs with
+;; `python3' in the Nix devshell of this repository (flake.nix and
+;; .envrc at the top), through `envrc-mode' in a buffer at that
+;; directory.  So it works from a buffer of any repository.  Run
+;; `direnv allow' there one time.  Else `uv run' starts it, and the
+;; PEP 723 header of the script gives it openpyxl.  Each line has a
+;; unique key, so the Model compares the two dumps by key and needs no
+;; `diff' program.
 ;;
 ;; Commands:
 ;;   `xlsx-diff-files'          compare two files.
@@ -442,6 +447,34 @@ changes do not appear.  Changes of workbook-level names come last."
   (and (null (xlsx-diff-report-sheets report))
        (null (xlsx-diff-report-names report))))
 
+;;;;; Tool command
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(define-error 'xlsx-diff-env-denied
+  "The direnv environment of the Nix devshell is not allowed")
+
+(define-error 'xlsx-diff-env-failed
+  "The direnv environment of the Nix devshell failed to load")
+
+(defun xlsx-diff-tool-command (env-status script by-column path)
+  "Return the argument list that dumps the workbook PATH with SCRIPT.
+ENV-STATUS is the state of the Nix devshell environment: `on' runs
+SCRIPT with `python3' of the devshell, nil or `none' runs it with
+`uv run'.  `denied' signals `xlsx-diff-env-denied' and `error' signals
+`xlsx-diff-env-failed'.  If BY-COLUMN is non-nil, pass `--by-column'."
+  (let* ((option (when by-column (list "--by-column")))
+         (target (list path))
+         (options-and-target (append option target))
+         (script-arguments (cons script options-and-target)))
+    (cl-case env-status
+      (on (cons "python3" script-arguments))
+      (denied (signal 'xlsx-diff-env-denied nil))
+      (error (signal 'xlsx-diff-env-failed nil))
+      ((nil none)
+       (let ((uv-run (list "uv" "run")))
+         (append uv-run script-arguments)))
+      (t (error "Unknown environment status: %S" env-status)))))
+
 ;;;; View
 
 (defface xlsx-diff-added
@@ -558,6 +591,12 @@ three text cells in the first 20 rows."
     (expand-file-name "xlsx_textconv.py" package-directory))
   "File name of the Python tool that dumps a workbook as text.")
 
+(defconst xlsx-diff--root
+  (let* ((package-directory (file-name-directory xlsx-diff--script))
+         (root (locate-dominating-file package-directory "flake.nix")))
+    (and root (expand-file-name root)))
+  "Directory of the flake.nix and .envrc of the Nix devshell, or nil.")
+
 (cl-defstruct (xlsx-diff-side (:constructor xlsx-diff-side-create))
   "One workbook to compare.
 If REV is nil, FILE is the absolute name of a file to read as it is.
@@ -568,10 +607,42 @@ of a Git repository, and REV is the revision string to read it from, or
 
 ;;;;; Read the workbooks
 
-(defun xlsx-diff--find-uv ()
-  "Return the file name of `uv', or signal a `user-error' if it is missing."
-  (or (executable-find "uv")
-      (user-error "Cannot find `uv'; install it to run the Excel tool")))
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(declare-function envrc-mode "envrc")
+(defvar envrc--status)
+
+(defun xlsx-diff--use-devshell-p ()
+  "Return non-nil if the tool can run in the Nix devshell through envrc."
+  (and xlsx-diff--root
+       (executable-find "nix")
+       (executable-find "direnv")
+       (require 'envrc nil t)))
+
+(defun xlsx-diff--enter-devshell ()
+  "Load the environment of the Nix devshell into the current buffer.
+Return the status of `envrc-mode': `on', `denied', `error' or `none'."
+  (setq default-directory xlsx-diff--root)
+  (envrc-mode 1)
+  ;; envrc has no public function that returns the status.
+  envrc--status)
+
+(defun xlsx-diff--tool-command (env-status path)
+  "Return the argument list that dumps the workbook PATH.
+ENV-STATUS is as for `xlsx-diff-tool-command'.  Signal a `user-error' if
+the devshell environment cannot load or `uv' is missing."
+  (let ((command (condition-case nil
+                     (xlsx-diff-tool-command env-status xlsx-diff--script
+                                             xlsx-diff-by-column path)
+                   (xlsx-diff-env-denied
+                    (user-error "direnv does not allow %s.envrc; run `direnv allow' there or M-x envrc-allow in a buffer there"
+                                xlsx-diff--root))
+                   (xlsx-diff-env-failed
+                    (user-error "The Nix devshell of %s failed to load; see M-x envrc-show-log in a buffer there"
+                                xlsx-diff--root)))))
+    (when (and (equal (car command) "uv")
+               (not (executable-find "uv")))
+      (user-error "Cannot find `uv'; install it, or Nix and direnv, to run the Excel tool"))
+    command))
 
 ;; Copy of the logic of `difftool--write-blob' in lisp/difftool/difftool.el.
 (defun xlsx-diff--write-blob (root rev file dest)
@@ -611,13 +682,6 @@ unique."
         (xlsx-diff--write-blob root rev file dest)
         dest))))
 
-(defun xlsx-diff--tool-arguments (path)
-  "Return the arguments of `uv' that dump the workbook PATH."
-  (let ((base (list "run" xlsx-diff--script))
-        (option (when xlsx-diff-by-column (list "--by-column")))
-        (target (list path)))
-    (append base option target)))
-
 (defun xlsx-diff--read-stderr (file)
   "Return the trimmed text of the file FILE, or an empty string."
   (if (file-readable-p file)
@@ -630,15 +694,21 @@ unique."
 (defun xlsx-diff--dump (path temp-dir index)
   "Return the text dump of the workbook PATH.
 Keep the standard error of the tool in a file of TEMP-DIR that INDEX makes
-unique.  Signal a `user-error' with that text if the tool fails."
-  (let* ((uv (xlsx-diff--find-uv))
-         (stderr-name (format "stderr-%d" index))
+unique.  Signal a `user-error' with that text if the tool fails.
+If the Nix devshell is usable, the tool runs with its environment."
+  (let* ((stderr-name (format "stderr-%d" index))
          (stderr-file (expand-file-name stderr-name temp-dir))
          (destination (list t stderr-file))
-         (arguments (xlsx-diff--tool-arguments path))
          (coding-system-for-read 'utf-8))
     (with-temp-buffer
-      (let ((status (apply #'call-process uv nil destination nil arguments)))
+      ;; `call-process' takes the buffer-local environment that
+      ;; `envrc-mode' sets in this buffer.
+      (let* ((env-status (when (xlsx-diff--use-devshell-p)
+                           (xlsx-diff--enter-devshell)))
+             (command (xlsx-diff--tool-command env-status path))
+             (program (car command))
+             (arguments (cdr command))
+             (status (apply #'call-process program nil destination nil arguments)))
         (unless (eq status 0)
           (let ((errors (xlsx-diff--read-stderr stderr-file)))
             (user-error "The Excel tool failed on %s (status %s): %s"

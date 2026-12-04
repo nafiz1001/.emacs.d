@@ -302,7 +302,8 @@
     (transient-append-suffix 'magit-diff "t"
       '("x" "External tool" difftool-magit-dwim))))
 
-;; Cell-level diff of two Excel workbooks.  Needs `uv' on PATH.
+;; Cell-level diff of two Excel workbooks.  Runs its Python tool in the
+;; Nix devshell of this repo (flake.nix, through envrc), else with `uv'.
 (use-package xlsx-diff
   :ensure nil
   :load-path "lisp/xlsx-diff"
