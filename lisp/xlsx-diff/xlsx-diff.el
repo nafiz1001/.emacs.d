@@ -4,7 +4,8 @@
 
 ;; Show what changed between two .xlsx files: cell values and hidden
 ;; changes (merged ranges, data validations, named ranges, sheet state).
-;; The viewer groups the changes by sheet and row and shows the old and
+;; The viewer groups the changes by sheet and row, or by sheet and
+;; column after `o' (`xlsx-diff-toggle-grouping'), and shows the old and
 ;; new value side by side.  It draws no grid.
 ;;
 ;; The Python tool `xlsx_textconv.py' (next to this file) prints one line
@@ -61,9 +62,10 @@ and one is nil if the item exists on one side only."
 
 (cl-defstruct (xlsx-diff-sheet (:constructor xlsx-diff-sheet-create))
   "The changes of one sheet.
-ROWS is a list of (ROW . CHANGES) of cell changes in row order.  HIDDEN
-is the list of the other changes."
-  name rows hidden)
+AXIS is `row' or `column'.  GROUPS is a list of (NUMBER . CHANGES) of
+cell changes.  NUMBER is the row or column number on AXIS, and the
+groups are in that order.  HIDDEN is the list of the other changes."
+  name axis groups hidden)
 
 (cl-defstruct (xlsx-diff-report (:constructor xlsx-diff-report-create))
   "All changes between two workbooks.
@@ -121,6 +123,20 @@ Both LF and CRLF end a line."
             (digit (- char ?A -1)))
         (setq number (+ shifted digit))))
     number))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff-column-name (number)
+  "Return the column name of the column NUMBER.
+1 is \"A\", 26 is \"Z\" and 27 is \"AA\"."
+  (let ((letters nil)
+        (rest number))
+    (while (> rest 0)
+      (let* ((zero-based (1- rest))
+             (digit (% zero-based 26))
+             (letter (+ ?A digit)))
+        (setq letters (cons letter letters))
+        (setq rest (/ zero-based 26))))
+    (cl-coerce letters 'string)))
 
 (defun xlsx-diff-split-coordinate (coordinate)
   "Split the cell COORDINATE, such as \"N7\", into (COLUMN . ROW).
@@ -343,17 +359,27 @@ the order of OLD-ITEMS, then the added items in the order of NEW-ITEMS."
   (let ((coordinate (xlsx-diff-change-key change)))
     (xlsx-diff-split-coordinate coordinate)))
 
-(defun xlsx-diff--cell-change< (a b)
+(defun xlsx-diff--axis-number (position axis)
+  "Return the number of the (COLUMN . ROW) POSITION on AXIS.
+AXIS is `row' or `column'."
+  (if (eq axis 'row) (cdr position) (car position)))
+
+(defun xlsx-diff--cross-axis (axis)
+  "Return the axis across AXIS: `column' for `row', `row' for `column'."
+  (if (eq axis 'row) 'column 'row))
+
+(defun xlsx-diff--cell-change< (a b axis)
   "Return non-nil if the cell of change A comes before that of B.
-Rows come first, then columns."
+Compare the numbers on AXIS first, then the numbers across it."
   (let* ((position-a (xlsx-diff--change-position a))
          (position-b (xlsx-diff--change-position b))
-         (row-a (cdr position-a))
-         (row-b (cdr position-b))
-         (column-a (car position-a))
-         (column-b (car position-b)))
-    (or (< row-a row-b)
-        (and (= row-a row-b) (< column-a column-b)))))
+         (cross (xlsx-diff--cross-axis axis))
+         (major-a (xlsx-diff--axis-number position-a axis))
+         (major-b (xlsx-diff--axis-number position-b axis))
+         (minor-a (xlsx-diff--axis-number position-a cross))
+         (minor-b (xlsx-diff--axis-number position-b cross)))
+    (or (< major-a major-b)
+        (and (= major-a major-b) (< minor-a minor-b)))))
 
 (defun xlsx-diff--kind-rank (kind)
   "Return the sort rank of the hidden-change KIND."
@@ -375,30 +401,32 @@ Order by kind, then by key."
     (or (< rank-a rank-b)
         (and (= rank-a rank-b) (string< key-a key-b)))))
 
-(defun xlsx-diff--finish-row (entry)
-  "Return the row ENTRY (ROW . REVERSED-CHANGES) with the changes in order."
-  (let ((row (car entry))
+(defun xlsx-diff--finish-group (entry)
+  "Return the group ENTRY (NUMBER . REVERSED-CHANGES) with the changes in order."
+  (let ((number (car entry))
         (changes (nreverse (cdr entry))))
-    (cons row changes)))
+    (cons number changes)))
 
-(defun xlsx-diff--group-rows (cell-changes)
-  "Group CELL-CHANGES by row.
-Return a list of (ROW . CHANGES) in row order.  The changes of a row are
-in column order."
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--group-cells (cell-changes axis)
+  "Group CELL-CHANGES by their number on AXIS, `row' or `column'.
+Return a list of (NUMBER . CHANGES) in the order of NUMBER.  The changes
+of a group are in the order of their number across AXIS."
   (let* ((copy (copy-sequence cell-changes))
-         (sorted (cl-stable-sort copy #'xlsx-diff--cell-change<))
+         (sorted (cl-stable-sort copy (lambda (a b)
+                                        (xlsx-diff--cell-change< a b axis))))
          (entries nil))
     (dolist (change sorted)
       (let* ((position (xlsx-diff--change-position change))
-             (row (cdr position))
+             (number (xlsx-diff--axis-number position axis))
              (current (car entries)))
-        (if (and current (= (car current) row))
+        (if (and current (= (car current) number))
             (let ((changes (cdr current)))
               (setcdr current (cons change changes)))
-          (let ((entry (cons row (list change))))
+          (let ((entry (cons number (list change))))
             (setq entries (cons entry entries))))))
     (let ((ordered (nreverse entries)))
-      (mapcar #'xlsx-diff--finish-row ordered))))
+      (mapcar #'xlsx-diff--finish-group ordered))))
 
 (defun xlsx-diff--sort-hidden (changes)
   "Return a sorted copy of the hidden CHANGES."
@@ -412,35 +440,40 @@ in column order."
                         (equal sheet name)))
                     changes))
 
-(defun xlsx-diff--make-sheet (name changes)
+(defun xlsx-diff--make-sheet (name changes axis)
   "Return the `xlsx-diff-sheet' of the sheet NAME for CHANGES, or nil.
-Return nil if CHANGES has no change of that sheet."
+Group the cell changes on AXIS.  Return nil if CHANGES has no change of
+that sheet."
   (let* ((own (xlsx-diff--changes-of-sheet changes name))
          (cells (cl-remove-if-not #'xlsx-diff--cell-change-p own))
          (others (cl-remove-if #'xlsx-diff--cell-change-p own))
-         (rows (xlsx-diff--group-rows cells))
+         (groups (xlsx-diff--group-cells cells axis))
          (hidden (xlsx-diff--sort-hidden others)))
     (when own
-      (xlsx-diff-sheet-create :name name :rows rows :hidden hidden))))
+      (xlsx-diff-sheet-create :name name :axis axis :groups groups
+                              :hidden hidden))))
 
-(defun xlsx-diff-group (changes sheet-order)
+(defun xlsx-diff-group (changes sheet-order axis)
   "Group CHANGES into an `xlsx-diff-report'.
 SHEET-ORDER is the list of sheet titles in report order.  Sheets without
-changes do not appear.  Changes of workbook-level names come last."
+changes do not appear.  The cell changes of a sheet are grouped on AXIS,
+`row' or `column'.  Changes of workbook-level names come last."
   (let ((sheets nil)
         (workbook-changes (cl-remove-if #'xlsx-diff-change-sheet changes)))
     (dolist (name sheet-order)
-      (let ((sheet (xlsx-diff--make-sheet name changes)))
+      (let ((sheet (xlsx-diff--make-sheet name changes axis)))
         (when sheet
           (setq sheets (cons sheet sheets)))))
     (let ((names (xlsx-diff--sort-hidden workbook-changes)))
       (xlsx-diff-report-create :sheets (nreverse sheets) :names names))))
 
-(defun xlsx-diff-build-report (old-items new-items)
-  "Compare OLD-ITEMS with NEW-ITEMS and return the `xlsx-diff-report'."
+(defun xlsx-diff-build-report (old-items new-items axis)
+  "Compare OLD-ITEMS with NEW-ITEMS and return the `xlsx-diff-report'.
+Group the cell changes of each sheet on AXIS, `row' or `column'."
+  (cl-check-type axis (member row column))
   (let ((changes (xlsx-diff-compare old-items new-items))
         (order (xlsx-diff-sheet-order old-items new-items)))
-    (xlsx-diff-group changes order)))
+    (xlsx-diff-group changes order axis)))
 
 (defun xlsx-diff-report-empty-p (report)
   "Return non-nil if REPORT has no change."
@@ -537,7 +570,8 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
          (new-text (xlsx-diff--side-text new 'xlsx-diff-added))
          (values (if merge-p merge-text (concat old-text arrow new-text)))
          (line (concat label ": " values)))
-    (propertize line 'xlsx-diff-change t)))
+    ;; The change itself, so a command can find its line again.
+    (propertize line 'xlsx-diff-change change)))
 
 (defun xlsx-diff--insert-changes (changes)
   "Insert one line for each of CHANGES."
@@ -545,16 +579,31 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
     (let ((line (xlsx-diff--change-line change)))
       (insert line "\n"))))
 
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--group-title (axis group)
+  "Return the heading text of GROUP, a (NUMBER . CHANGES) on AXIS.
+A column title has the header of its first change, if there is one."
+  (let ((number (car group)))
+    (if (eq axis 'row)
+        (format "Row %d" number)
+      (let* ((letters (xlsx-diff-column-name number))
+             (first-change (cadr group))
+             (header (xlsx-diff-change-header first-change)))
+        (if header
+            (format "Column %s [%s]" letters header)
+          (format "Column %s" letters))))))
+
 (defun xlsx-diff--insert-sheet (sheet)
   "Insert the headings and change lines of SHEET."
   (let* ((name (xlsx-diff-sheet-name sheet))
          (title (format "Sheet: %s" name))
+         (axis (xlsx-diff-sheet-axis sheet))
          (hidden (xlsx-diff-sheet-hidden sheet)))
     (xlsx-diff--insert-heading 1 title)
-    (dolist (entry (xlsx-diff-sheet-rows sheet))
-      (let ((row-title (format "Row %d" (car entry))))
-        (xlsx-diff--insert-heading 2 row-title)
-        (xlsx-diff--insert-changes (cdr entry))))
+    (dolist (group (xlsx-diff-sheet-groups sheet))
+      (let ((group-title (xlsx-diff--group-title axis group)))
+        (xlsx-diff--insert-heading 2 group-title)
+        (xlsx-diff--insert-changes (cdr group))))
     (when hidden
       (xlsx-diff--insert-heading 2 "Hidden changes")
       (xlsx-diff--insert-changes hidden))))
@@ -715,9 +764,10 @@ If the Nix devshell is usable, the tool runs with its environment."
                         path status errors)))
         (buffer-string)))))
 
-(defun xlsx-diff--compute-report (old-side new-side)
+(defun xlsx-diff--compute-report (old-side new-side axis)
   "Return the `xlsx-diff-report' between the workbooks OLD-SIDE and NEW-SIDE.
-Remove the temporary files before it returns."
+Group the cell changes on AXIS.  Remove the temporary files before it
+returns."
   (let ((temp-dir (make-temp-file "xlsx-diff" t)))
     (unwind-protect
         (let* ((default-directory temp-dir)
@@ -727,13 +777,16 @@ Remove the temporary files before it returns."
                (new-text (xlsx-diff--dump new-path temp-dir 1))
                (old-items (xlsx-diff-parse-dump old-text))
                (new-items (xlsx-diff-parse-dump new-text)))
-          (xlsx-diff-build-report old-items new-items))
+          (xlsx-diff-build-report old-items new-items axis))
       (delete-directory temp-dir t))))
 
 ;;;;; Buffer and mode
 
 (defvar-local xlsx-diff--request nil
   "The (OLD-SIDE . NEW-SIDE) that the buffer shows, for `xlsx-diff-refresh'.")
+
+(defvar-local xlsx-diff--axis 'row
+  "The axis, `row' or `column', on which the buffer groups cell changes.")
 
 (defun xlsx-diff--rev-label (rev)
   "Return the name of the revision REV, a string or `:index'."
@@ -810,7 +863,39 @@ there is none, leave point where it was."
     (user-error "This buffer has no comparison to refresh"))
   (let ((old-side (car xlsx-diff--request))
         (new-side (cdr xlsx-diff--request)))
-    (xlsx-diff--show old-side new-side)))
+    (xlsx-diff--show old-side new-side xlsx-diff--axis)))
+
+(defun xlsx-diff--same-change-p (a b)
+  "Return non-nil if the changes A and B are of the same item."
+  (and (eq (xlsx-diff-change-kind a) (xlsx-diff-change-kind b))
+       (equal (xlsx-diff-change-sheet a) (xlsx-diff-change-sheet b))
+       (equal (xlsx-diff-change-key a) (xlsx-diff-change-key b))))
+
+(defun xlsx-diff--goto-change (change)
+  "Move point to the line of the change of the same item as CHANGE.
+If there is none, move to the start of the buffer."
+  (goto-char (point-min))
+  (let ((match (text-property-search-forward 'xlsx-diff-change change
+                                             #'xlsx-diff--same-change-p)))
+    (when match
+      (let ((start (prop-match-beginning match)))
+        (goto-char start)))))
+
+(defun xlsx-diff-toggle-grouping ()
+  "Group the cell changes by column if they are grouped by row, else by row.
+This runs the comparison again.  Point stays on the same change."
+  (interactive)
+  (unless xlsx-diff--request
+    (user-error "This buffer has no comparison to regroup"))
+  (let* ((line-start (line-beginning-position))
+         (change (get-text-property line-start 'xlsx-diff-change))
+         (old-side (car xlsx-diff--request))
+         (new-side (cdr xlsx-diff--request))
+         (axis (xlsx-diff--cross-axis xlsx-diff--axis)))
+    (xlsx-diff--show old-side new-side axis)
+    (when change
+      (xlsx-diff--goto-change change))
+    (message "Grouped by %s" axis)))
 
 (defvar-keymap xlsx-diff-mode-map
   :doc "Keymap of `xlsx-diff-mode'."
@@ -818,12 +903,13 @@ there is none, leave point where it was."
   "n" #'xlsx-diff-next-change
   "p" #'xlsx-diff-previous-change
   "TAB" #'xlsx-diff-toggle-fold
+  "o" #'xlsx-diff-toggle-grouping
   "g" #'xlsx-diff-refresh)
 
 (define-derived-mode xlsx-diff-mode special-mode "XLSX-Diff"
   "Major mode that shows the changes between two Excel workbooks.
-The buffer has outline headings for sheets, rows, hidden changes and
-workbook names.
+The buffer has outline headings for sheets, rows or columns, hidden
+changes and workbook names.
 
 \\{xlsx-diff-mode-map}"
   (setq-local outline-regexp "\\*+ ")
@@ -831,9 +917,10 @@ workbook names.
   (setq-local truncate-lines nil)
   (outline-minor-mode 1))
 
-(defun xlsx-diff--show (old-side new-side)
-  "Compare OLD-SIDE with NEW-SIDE and show the result in its buffer."
-  (let* ((report (xlsx-diff--compute-report old-side new-side))
+(defun xlsx-diff--show (old-side new-side axis)
+  "Compare OLD-SIDE with NEW-SIDE and show the result in its buffer.
+Group the cell changes on AXIS, `row' or `column'."
+  (let* ((report (xlsx-diff--compute-report old-side new-side axis))
          (name (xlsx-diff--buffer-name old-side new-side))
          (old-label (xlsx-diff--side-label old-side))
          (new-label (xlsx-diff--side-label new-side))
@@ -842,6 +929,7 @@ workbook names.
       (unless (derived-mode-p 'xlsx-diff-mode)
         (xlsx-diff-mode))
       (setq xlsx-diff--request (cons old-side new-side))
+      (setq xlsx-diff--axis axis)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (xlsx-diff--insert-report report old-label new-label))
@@ -864,7 +952,7 @@ workbook names.
          (new-file (expand-file-name new))
          (old-side (xlsx-diff-side-create :file old-file))
          (new-side (xlsx-diff-side-create :file new-file)))
-    (xlsx-diff--show old-side new-side)))
+    (xlsx-diff--show old-side new-side 'row)))
 
 (defun xlsx-diff--read-revisions ()
   "Read the arguments for `xlsx-diff-file-revisions'."
@@ -900,7 +988,7 @@ means the file in the Git index."
          (relative (file-relative-name absolute root))
          (old-side (xlsx-diff--revision-side root relative rev-a))
          (new-side (xlsx-diff--revision-side root relative rev-b)))
-    (xlsx-diff--show old-side new-side)))
+    (xlsx-diff--show old-side new-side 'row)))
 
 ;;;;; Magit
 

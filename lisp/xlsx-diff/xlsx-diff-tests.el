@@ -47,11 +47,20 @@
         (xlsx-diff-change-old change)
         (xlsx-diff-change-new change)))
 
-(defun xlsx-diff-tests--report (old new)
-  "Return the report of the dump texts OLD and NEW."
+(defun xlsx-diff-tests--report (old new &optional axis)
+  "Return the report of the dump texts OLD and NEW.
+Group the cell changes on AXIS, `row' if nil."
   (let ((old-items (xlsx-diff-parse-dump old))
-        (new-items (xlsx-diff-parse-dump new)))
-    (xlsx-diff-build-report old-items new-items)))
+        (new-items (xlsx-diff-parse-dump new))
+        (group-axis (or axis 'row)))
+    (xlsx-diff-build-report old-items new-items group-axis)))
+
+(defun xlsx-diff-tests--group-layout (sheet)
+  "Return the groups of SHEET as (NUMBER KEY...) lists."
+  (mapcar (lambda (group)
+            (cons (car group)
+                  (mapcar #'xlsx-diff-change-key (cdr group))))
+          (xlsx-diff-sheet-groups sheet)))
 
 ;;;; Coordinates
 
@@ -60,6 +69,13 @@
   (should (= 26 (xlsx-diff-column-number "Z")))
   (should (= 27 (xlsx-diff-column-number "AA")))
   (should (= 703 (xlsx-diff-column-number "AAA"))))
+
+(ert-deftest xlsx-diff-test-column-name ()
+  (should (equal "A" (xlsx-diff-column-name 1)))
+  (should (equal "Z" (xlsx-diff-column-name 26)))
+  (should (equal "AA" (xlsx-diff-column-name 27)))
+  (should (equal "ZZ" (xlsx-diff-column-name 702)))
+  (should (equal "AAA" (xlsx-diff-column-name 703))))
 
 (ert-deftest xlsx-diff-test-split-coordinate ()
   (should (equal '(14 . 7) (xlsx-diff-split-coordinate "N7")))
@@ -203,23 +219,36 @@
 
 ;;;; Group
 
+(defconst xlsx-diff-tests--scattered-cells
+  (string-join '("=== Sheet: S [state=visible] ==="
+                 "S!B2: 1"
+                 "S!A10: 1"
+                 "S!AA2: 1"
+                 "S!A2: 1"
+                 "S!C1: 1")
+               "\n")
+  "A dump with cells in no row or column order.")
+
 (ert-deftest xlsx-diff-test-group-sorts-by-row-then-column ()
   (let* ((old "=== Sheet: S [state=visible] ===")
-         (new (string-join '("=== Sheet: S [state=visible] ==="
-                             "S!B2: 1"
-                             "S!A10: 1"
-                             "S!AA2: 1"
-                             "S!A2: 1"
-                             "S!C1: 1")
-                           "\n"))
-         (report (xlsx-diff-tests--report old new))
+         (report (xlsx-diff-tests--report old xlsx-diff-tests--scattered-cells))
          (sheet (car (xlsx-diff-report-sheets report)))
-         (rows (xlsx-diff-sheet-rows sheet))
-         (layout (mapcar (lambda (entry)
-                           (cons (car entry)
-                                 (mapcar #'xlsx-diff-change-key (cdr entry))))
-                         rows)))
+         (layout (xlsx-diff-tests--group-layout sheet)))
+    (should (eq 'row (xlsx-diff-sheet-axis sheet)))
     (should (equal '((1 "C1") (2 "A2" "B2" "AA2") (10 "A10")) layout))))
+
+(ert-deftest xlsx-diff-test-group-by-column-sorts-by-column-then-row ()
+  (let* ((old "=== Sheet: S [state=visible] ===")
+         (report (xlsx-diff-tests--report old xlsx-diff-tests--scattered-cells
+                                          'column))
+         (sheet (car (xlsx-diff-report-sheets report)))
+         (layout (xlsx-diff-tests--group-layout sheet)))
+    (should (eq 'column (xlsx-diff-sheet-axis sheet)))
+    (should (equal '((1 "A2" "A10") (2 "B2") (3 "C1") (27 "AA2")) layout))))
+
+(ert-deftest xlsx-diff-test-build-report-rejects-unknown-axis ()
+  (let ((items (xlsx-diff-parse-dump xlsx-diff-tests--scattered-cells)))
+    (should-error (xlsx-diff-build-report items items 'diagonal))))
 
 (ert-deftest xlsx-diff-test-group-hidden-after-cells-in-kind-order ()
   (let* ((old (string-join '("=== Sheet: S [state=visible] ==="
@@ -240,7 +269,7 @@
                           (list (xlsx-diff-change-kind change)
                                 (xlsx-diff-change-key change)))
                         hidden)))
-    (should (= 1 (length (xlsx-diff-sheet-rows sheet))))
+    (should (= 1 (length (xlsx-diff-sheet-groups sheet))))
     (should (equal '((sheet-state "state")
                      (merge "A1:B1")
                      (merge "D1:E1")
@@ -311,6 +340,23 @@
                              "N7 [Index Set]: 'old' → 'new'\n"
                              "** Hidden changes\n"
                              "merged A1:B1: removed\n")
+                     (buffer-substring-no-properties (point-min) (point-max)))))))
+
+(ert-deftest xlsx-diff-test-view-renders-column-headings ()
+  (let* ((old "=== Sheet: S [state=visible] ===")
+         (new (string-join '("=== Sheet: S [state=visible] ==="
+                             "S!N7 [Index Set]: 'a'"
+                             "S!AA2: 'b'")
+                           "\n"))
+         (report (xlsx-diff-tests--report old new 'column)))
+    (with-temp-buffer
+      (xlsx-diff--insert-report report "old.xlsx" "new.xlsx")
+      (should (equal (concat "Old: old.xlsx\nNew: new.xlsx\n\n"
+                             "* Sheet: S\n"
+                             "** Column N [Index Set]\n"
+                             "N7 [Index Set]: ∅ → 'a'\n"
+                             "** Column AA\n"
+                             "AA2: ∅ → 'b'\n")
                      (buffer-substring-no-properties (point-min) (point-max)))))))
 
 (ert-deftest xlsx-diff-test-view-no-changes ()
