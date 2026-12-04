@@ -14,6 +14,10 @@
 ;;   ("python manage.py runserver").
 ;; - `freezeman-npm-start': "npm start" in the frontend.
 ;; - `freezeman-manage-shell': Django shell in an inferior Python buffer.
+;; - `freezeman-manage-shell-eval': evaluate a Python expression, for
+;;   example a QuerySet, in that shell.  Return its repr text, or the
+;;   value as Lisp data (alists and lists).  It starts the shell if it
+;;   does not run.
 ;; - `freezeman-eglot-setup': run the language servers through Eglot.
 ;; - `freezeman-install-tools': install the language servers and
 ;;   eslint_d.
@@ -105,8 +109,9 @@
 ;;
 ;; The file has three sections, as the rule "Library design (MVC)" of
 ;; AGENTS.md says.  ";;;; Model" has the stacks, the commands, the steps
-;; of a restore, the rules that read an ESLint result and the rules that
-;; make a pytest node id.  It reads no
+;; of a restore, the rules that read an ESLint result, the rules that
+;; make a pytest node id and the Python code and result of
+;; `freezeman-manage-shell-eval'.  It reads no
 ;; user option.  ";;;; View" has the text and the Flymake diagnostics
 ;; that the user sees.  ";;;; Controller" has the user options, the
 ;; interactive commands, the menus and the code that calls Emacs and
@@ -133,10 +138,13 @@
 (require 'transient)
 (require 'treesit)
 (require 'podman-runner)
+(require 'json)
 
 (defvar eglot-server-programs)
 (declare-function eglot-managed-p "eglot")
 (defvar python-shell-prompt-detect-enabled)
+(defvar python-shell--first-prompt-received)
+(declare-function python-shell-send-string-no-output "python")
 (defvar sql-postgres-program)
 (defvar sql-postgres-options)
 (defvar sql-postgres-login-params)
@@ -515,6 +523,127 @@ flags of pytest."
     (podman-runner-exec stack :service "dev" :tty nil
                         :container-workdir backend :command words)))
 
+;;;;; Shell eval
+
+(define-error 'freezeman-manage-shell-eval-error "Error in the Django shell")
+
+(defconst freezeman--shell-eval-marker "FREEZEMAN-EMACS:"
+  "Text before the JSON result in the output of the Django shell.")
+
+;; The function gets the namespace of the shell as its `globals()',
+;; because code.interact runs the input with exec in that dict.  The
+;; names of django.db.models come first, so Subquery, OuterRef and Count
+;; work without an import, and the names of the shell win.
+;; lisp/freezeman/freezeman-tests.el runs this code with a fake Django.
+(defconst freezeman--shell-eval-helper-source "\
+def __freezeman_emacs_eval(source, convert):
+    import datetime, json, traceback
+    from django.db import models
+    from django.db.models import functions
+
+    def public(module):
+        return {name: getattr(module, name)
+                for name in dir(module) if not name.startswith('_')}
+
+    def to_data(value, annotations=()):
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+        if isinstance(value, models.Model):
+            row = {field.attname: to_data(getattr(value, field.attname))
+                   for field in value._meta.concrete_fields}
+            for name in annotations:
+                row[name] = to_data(getattr(value, name, None))
+            return row
+        if isinstance(value, models.QuerySet):
+            names = list(value.query.annotation_select)
+            return [to_data(item, names) for item in value]
+        if isinstance(value, dict):
+            return {str(key): to_data(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [to_data(item) for item in value]
+        if isinstance(value, (datetime.date, datetime.time)):
+            return value.isoformat()
+        return str(value)
+
+    try:
+        namespace = public(models)
+        namespace.update(public(functions))
+        namespace.update(globals())
+        result = eval(source, namespace)
+        value = to_data(result) if convert else repr(result)
+        envelope = {'ok': True, 'value': value}
+    except Exception:
+        envelope = {'ok': False, 'error': traceback.format_exc()}
+    print('FREEZEMAN-EMACS:' + json.dumps(envelope, ensure_ascii=True))
+"
+  "Python source of the function that evaluates an expression for Emacs.
+It prints `freezeman--shell-eval-marker' and a JSON object: ok and
+value, or ok and the traceback in error.")
+
+;; Host function: Emacs-only.
+(defun freezeman--python-string-literal (text)
+  "Return TEXT as a Python string literal.
+A JSON string is a valid Python string literal."
+  (json-encode-string text))
+
+;; Host function: Emacs-only.
+(defun freezeman--parse-json (text)
+  "Return the parsed JSON TEXT.
+Objects are alists and arrays are lists.  null is `:null' and false is
+`:false', so they differ from a missing key."
+  (json-parse-string text :object-type 'alist :array-type 'list
+                     :null-object :null :false-object :false))
+
+;; Host function: Emacs-only.
+(defun freezeman--json-field (object key)
+  "Return the value of KEY, a symbol, in OBJECT, a parsed JSON object."
+  (alist-get key object))
+
+;; Host function: Emacs-only.
+(defun freezeman--lines (text)
+  "Return the lines of TEXT."
+  (split-string text "\r?\n"))
+
+(defun freezeman--shell-eval-code (source convert)
+  "Return the Python code that evaluates the expression SOURCE for Emacs.
+If CONVERT is non-nil, the result is the value as JSON.  Else it is the
+repr text of the value."
+  (let ((literal (freezeman--python-string-literal source))
+        (flag (if convert "True" "False")))
+    (freezeman--format "%s\n__freezeman_emacs_eval(%s, %s)\n"
+                       freezeman--shell-eval-helper-source literal flag)))
+
+(defun freezeman--signal-shell-eval-error (text)
+  "Signal `freezeman-manage-shell-eval-error' with the message TEXT."
+  (let ((data (list text)))
+    (signal 'freezeman-manage-shell-eval-error data)))
+
+;; lisp/freezeman/freezeman-tests.el tests this function.
+(defun freezeman--shell-eval-output-value (output)
+  "Return the value in OUTPUT, the output of `freezeman--shell-eval-code'.
+Use the last line with `freezeman--shell-eval-marker'.  OUTPUT can be
+nil.  Signal `freezeman-manage-shell-eval-error' if the expression
+failed or OUTPUT has no result."
+  (let* ((lines (freezeman--lines (or output "")))
+         (marker freezeman--shell-eval-marker)
+         (marker-length (length marker))
+         (json nil))
+    (dolist (line lines)
+      (let ((start (cl-search marker line)))
+        (when start
+          (let ((json-start (+ start marker-length)))
+            (setq json (cl-subseq line json-start))))))
+    (unless json
+      (let ((text (freezeman--format "No result from the Django shell: %s"
+                                     output)))
+        (freezeman--signal-shell-eval-error text)))
+    (let* ((envelope (freezeman--parse-json json))
+           (ok (freezeman--json-field envelope 'ok)))
+      (unless (eq ok t)
+        (let ((traceback (freezeman--json-field envelope 'error)))
+          (freezeman--signal-shell-eval-error traceback)))
+      (freezeman--json-field envelope 'value))))
+
 ;;;; View
 
 (defun freezeman--stack-description (kind)
@@ -568,6 +697,20 @@ Stay on LINE if COLUMN is after its end."
 (defun freezeman--pytest-buffer-name (_mode)
   "Return the name of the buffer of the pytest runs, for `compile'."
   "*freezeman pytest*")
+
+(defun freezeman--show-shell-eval-result (value convert)
+  "Show VALUE, a result of `freezeman-manage-shell-eval', in a buffer.
+If CONVERT is non-nil, VALUE is Lisp data.  Else it is repr text."
+  (let ((buffer (get-buffer-create "*freezeman shell eval*")))
+    (with-current-buffer buffer
+      (special-mode)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (if convert
+            (pp value (current-buffer))
+          (insert value))
+        (goto-char (point-min))))
+    (display-buffer buffer)))
 
 ;;;; Controller
 
@@ -816,12 +959,20 @@ Kill the buffer of an earlier run first."
     (freezeman--kill-buffer "npm start")
     (async-shell-command command "npm start")))
 
+(defvar freezeman--manage-shell-process nil
+  "Process of the last Django shell that `freezeman-manage-shell' started.")
+
 ;;;###autoload
 (defun freezeman-manage-shell ()
   "Run the Django shell of the Freezeman backend in an inferior Python.
 To restart the shell, kill its buffer and run this command again.
 `python-shell-restart' loses the container settings."
   (interactive)
+  (freezeman--start-manage-shell t))
+
+(defun freezeman--start-manage-shell (show)
+  "Start the Django shell of the Freezeman backend and return its process.
+If SHOW is non-nil, show its buffer."
   (let* ((root (freezeman--root))
          (default-directory root)
          (stack (freezeman--current-dev-stack root))
@@ -839,14 +990,92 @@ To restart the shell, kill its buffer and run this command again.
             ;; podman-compose, as a Python interpreter.  It fails and
             ;; warns.  The default prompt regexps match the Django shell.
             (let ((python-shell-prompt-detect-enabled nil))
-              (run-python command nil t)))
+              (run-python command nil show)))
            (buffer (process-buffer process)))
       ;; python.el makes its temporary files in the process buffer.
       ;; The process output, and so the setup code that python.el sends
       ;; at the first prompt, is read only after this command returns.
       (with-current-buffer buffer
         (setq-local temporary-file-directory
-                    (file-name-as-directory temp-directory))))))
+                    (file-name-as-directory temp-directory)))
+      (setq freezeman--manage-shell-process process))))
+
+(defcustom freezeman-manage-shell-eval-timeout 120
+  "Seconds that `freezeman-manage-shell-eval' waits for a new shell."
+  :type 'number)
+
+(defvar freezeman--shell-eval-history nil
+  "History of the expressions of `freezeman-manage-shell-eval'.")
+
+;; lisp/freezeman/freezeman-tests.el tests this wait.
+(defun freezeman--wait-for-first-prompt (process seconds)
+  "Wait up to SECONDS until the Django shell PROCESS is ready.
+Signal a `user-error' if it exits or the time ends."
+  (let ((buffer (process-buffer process))
+        (deadline (+ (float-time) seconds)))
+    ;; python.el sets this variable and sends its setup code in the same
+    ;; process filter call, so the setup is done when it is non-nil.
+    (while (not (buffer-local-value 'python-shell--first-prompt-received
+                                    buffer))
+      (unless (process-live-p process)
+        (user-error "The Freezeman Django shell exited.  See its buffer %s"
+                    (buffer-name buffer)))
+      (when (> (float-time) deadline)
+        (user-error "The Freezeman Django shell did not start in %s seconds"
+                    seconds))
+      (accept-process-output process 0.5))))
+
+(defun freezeman--live-manage-shell-process ()
+  "Return the process of a ready Django shell of Freezeman.
+Use the shell of `freezeman-manage-shell' if it runs.  Else start one
+and wait for its first prompt.  Output before that prompt, like the
+banner, would end the read of `python-shell-send-string-no-output'
+early."
+  (require 'python)
+  (let ((process (if (process-live-p freezeman--manage-shell-process)
+                     freezeman--manage-shell-process
+                   (freezeman--start-manage-shell nil))))
+    (freezeman--wait-for-first-prompt process
+                                      freezeman-manage-shell-eval-timeout)
+    process))
+
+;; lisp/freezeman/freezeman-tests.el tests this command with stubs.
+;; lisp/freezeman/freezeman-live-tests.el tests it in a real `dev'.
+;;;###autoload
+(defun freezeman-manage-shell-eval (source &optional convert)
+  "Evaluate the Python expression SOURCE in the Freezeman Django shell.
+Use the shell of `freezeman-manage-shell'.  Start it if it does not run.
+The names of django.db.models and django.db.models.functions, like
+Subquery, OuterRef and Count, are available without an import.
+
+If CONVERT is nil, return the repr text of the value.  Else return the
+value as Lisp data: an object (dict, model instance) is an alist with
+symbol keys, a list or a QuerySet is a list, None is `:null' and False
+is `:false'.  A model instance has its concrete fields and the
+annotations of its QuerySet.  Dates are ISO 8601 text.  Decimal, UUID
+and other values are their str text.
+
+Signal `freezeman-manage-shell-eval-error' with the traceback if the
+expression fails.
+
+Interactively, read SOURCE, set CONVERT with a prefix argument, and
+show the result in the buffer *freezeman shell eval*."
+  (interactive
+   (let ((source (read-string "Python expression: " nil
+                              'freezeman--shell-eval-history)))
+     (list source current-prefix-arg)))
+  (let* ((process (freezeman--live-manage-shell-process))
+         (code (freezeman--shell-eval-code source convert))
+         (output (python-shell-send-string-no-output code process)))
+    (if (not (called-interactively-p 'any))
+        (freezeman--shell-eval-output-value output)
+      (let ((value (condition-case err
+                       (freezeman--shell-eval-output-value output)
+                     (freezeman-manage-shell-eval-error
+                      (let ((text (cadr err)))
+                        (user-error "%s" text))))))
+        (freezeman--show-shell-eval-result value convert)
+        value))))
 
 ;; lisp/freezeman/freezeman-tests.el tests the tool functions.
 
@@ -1494,7 +1723,8 @@ the application its development settings after it."
   [["Run in dev"
     ("r" "Django server (manage.py runserver)" freezeman-manage-runserver)
     ("n" "Frontend (npm start)" freezeman-npm-start)
-    ("s" "Django shell (manage.py shell)" freezeman-manage-shell)]
+    ("s" "Django shell (manage.py shell)" freezeman-manage-shell)
+    ("e" "Eval in the Django shell" freezeman-manage-shell-eval)]
    ["Tools"
     ("i" "Install the language servers" freezeman-install-tools)
     ("p" "Podman..." freezeman-podman)

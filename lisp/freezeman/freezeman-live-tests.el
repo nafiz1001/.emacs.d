@@ -88,6 +88,41 @@ python.el sends multi-line code through a temporary file."
             (should-not (get-buffer "*Warnings*")))
         (freezeman-live-tests--kill buffer)))))
 
+(ert-deftest freezeman-live-tests-manage-shell-eval ()
+  "Expressions and model queries run in a Django shell that the
+command starts."
+  (skip-unless (and freezeman-live-tests--root
+                    (executable-find "podman-compose")))
+  (let ((freezeman-project-root freezeman-live-tests--root)
+        (freezeman--manage-shell-process nil)
+        (display-buffer-alist '((".*" display-buffer-no-window))))
+    (unwind-protect
+        (progn
+          (should (equal (freezeman-manage-shell-eval "1 + 1" t) 2))
+          (should (equal (freezeman-manage-shell-eval "1 + 1") "2"))
+          (should (equal (freezeman-manage-shell-eval
+                          "{'a': None, 'b': False}" t)
+                         '((a . :null) (b . :false))))
+          (should (integerp (freezeman-manage-shell-eval
+                             "Sample.objects.count()" t)))
+          (let ((rows (freezeman-manage-shell-eval
+                       "list(Sample.objects.annotate(n=Count('id')).values('id', 'n')[:2])"
+                       t)))
+            (dolist (row rows)
+              (should (integerp (alist-get 'id row)))
+              (should (eql (alist-get 'n row) 1))))
+          (let ((rows (freezeman-manage-shell-eval
+                       "Sample.objects.annotate(x=Subquery(Sample.objects.filter(pk=OuterRef('pk')).values('name')[:1]))[:2]"
+                       t)))
+            (dolist (row rows)
+              (should (equal (alist-get 'x row) (alist-get 'name row)))))
+          (let ((err (should-error (freezeman-manage-shell-eval "1/0")
+                                   :type 'freezeman-manage-shell-eval-error)))
+            (should (string-match-p "ZeroDivisionError" (cadr err)))))
+      (when freezeman--manage-shell-process
+        (freezeman-live-tests--kill
+         (process-buffer freezeman--manage-shell-process))))))
+
 (defun freezeman-live-tests--eglot (file mode)
   "Open FILE of the checkout in MODE, start Eglot, return the server."
   (let* ((path (expand-file-name file freezeman-live-tests--root))

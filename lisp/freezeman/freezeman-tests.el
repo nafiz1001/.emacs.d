@@ -854,6 +854,7 @@ their command."
                  '((freezeman "r" freezeman-manage-runserver)
                    (freezeman "n" freezeman-npm-start)
                    (freezeman "s" freezeman-manage-shell)
+                   (freezeman "e" freezeman-manage-shell-eval)
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "p" freezeman-podman)
                    (freezeman "t" freezeman-pytest)
@@ -1298,5 +1299,181 @@ Fail if the Python grammar is missing."
     (let ((file (file-name-concat root "frontend" "a.py")))
       (freezeman-tests--with-python-tests file
         (should-error (freezeman-pytest-file nil) :type 'user-error)))))
+
+;;;; Shell eval
+
+(ert-deftest freezeman-tests-shell-eval-code ()
+  "The code has the helper and the call with the encoded source."
+  (let ((code (freezeman--shell-eval-code "a\"b" t)))
+    (should (string-prefix-p freezeman--shell-eval-helper-source code))
+    (should (string-suffix-p "__freezeman_emacs_eval(\"a\\\"b\", True)\n"
+                             code)))
+  (let ((code (freezeman--shell-eval-code "1" nil)))
+    (should (string-suffix-p "__freezeman_emacs_eval(\"1\", False)\n" code))))
+
+(ert-deftest freezeman-tests-shell-eval-output-value ()
+  "The value comes from the last marker line.  null and false differ
+from a missing key."
+  (let ((output (concat "noise\r\n"
+                        "FREEZEMAN-EMACS:{\"ok\": true, \"value\": 1}\r\n"
+                        ">>> FREEZEMAN-EMACS:{\"ok\": true, \"value\": "
+                        "{\"a\": null, \"b\": false, \"c\": {}, "
+                        "\"d\": [1, [2, \"x\"]]}}")))
+    (should (equal (freezeman--shell-eval-output-value output)
+                   '((a . :null) (b . :false) (c) (d 1 (2 "x"))))))
+  (let ((err (should-error
+              (freezeman--shell-eval-output-value
+               "FREEZEMAN-EMACS:{\"ok\": false, \"error\": \"Traceback: boom\"}")
+              :type 'freezeman-manage-shell-eval-error)))
+    (should (equal (cadr err) "Traceback: boom")))
+  (dolist (output '(nil "" "NameError: x"))
+    (should-error (freezeman--shell-eval-output-value output)
+                  :type 'freezeman-manage-shell-eval-error)))
+
+(defconst freezeman-tests--fake-django
+  '(("django/__init__.py" . "")
+    ("django/db/__init__.py" . "")
+    ("django/db/models/__init__.py" . "\
+class Model:
+    pass
+
+class QuerySet(list):
+    pass
+
+Q = 'Q'
+Count = 'models Count'
+")
+    ("django/db/models/functions.py" . "Lower = 'Lower'\n"))
+  "Files of a fake Django package: (FILE . TEXT).")
+
+(defconst freezeman-tests--fake-shell-prelude "\
+import sys, datetime
+sys.path.insert(0, sys.argv[1])
+from decimal import Decimal
+from django.db import models
+
+Count = 'shell Count'
+
+class Field:
+    def __init__(self, attname):
+        self.attname = attname
+
+class Meta:
+    concrete_fields = [Field('id'), Field('name')]
+
+class Sample(models.Model):
+    _meta = Meta()
+
+    def __init__(self, id, name, n):
+        self.id, self.name, self.n = id, name, n
+
+class Query:
+    annotation_select = {'n': None}
+
+def samples():
+    queryset = models.QuerySet([Sample(1, 'a', 5), Sample(2, None, 6)])
+    queryset.query = Query()
+    return queryset
+"
+  "Python code that makes the namespace of a fake Django shell.")
+
+(defun freezeman-tests--python-eval (source convert)
+  "Return the value of SOURCE from the helper, run by python3.
+The shell is fake: a namespace with a fake Django.  CONVERT is as in
+`freezeman-manage-shell-eval'."
+  (let ((directory (make-temp-file "freezeman-tests-django-" t)))
+    (unwind-protect
+        (progn
+          (pcase-dolist (`(,file . ,text) freezeman-tests--fake-django)
+            (let ((path (expand-file-name file directory)))
+              (make-directory (file-name-directory path) t)
+              (with-temp-file path
+                (insert text))))
+          (let* ((code (freezeman--shell-eval-code source convert))
+                 (script (concat freezeman-tests--fake-shell-prelude code))
+                 (output (with-temp-buffer
+                           (insert script)
+                           (call-process-region (point-min) (point-max)
+                                                "python3" t t nil
+                                                "-I" "-" directory)
+                           (buffer-string))))
+            (freezeman--shell-eval-output-value output)))
+      (delete-directory directory t))))
+
+(ert-deftest freezeman-tests-shell-eval-python ()
+  "The helper converts the values, in a fake Django shell."
+  (skip-unless (executable-find "python3"))
+  (should (equal (freezeman-tests--python-eval
+                  (concat "{'a': None, 'b': False, 'c': [1, 2.5, (3,)],"
+                          " 'd': {}, 'e': Decimal('1.10'),"
+                          " 'f': datetime.date(2026, 12, 4), 7: 'seven'}")
+                  t)
+                 '((a . :null) (b . :false) (c 1 2.5 (3)) (d)
+                   (e . "1.10") (f . "2026-12-04") (\7 . "seven"))))
+  ;; The source text arrives intact.
+  (should (equal (freezeman-tests--python-eval
+                  "'a\"b\\\\c/\u00e9' + \"\\n\"" t)
+                 "a\"b\\c/\u00e9\n"))
+  (should (equal (freezeman-tests--python-eval "[1, None]" nil)
+                 "[1, None]"))
+  ;; The names of django.db.models, of its functions and of the shell.
+  (should (equal (freezeman-tests--python-eval "[Q, Lower, Count]" t)
+                 '("Q" "Lower" "shell Count")))
+  (should (equal (freezeman-tests--python-eval "samples()" t)
+                 '(((id . 1) (name . "a") (n . 5))
+                   ((id . 2) (name . :null) (n . 6)))))
+  (let ((err (should-error (freezeman-tests--python-eval "1/0" t)
+                           :type 'freezeman-manage-shell-eval-error)))
+    (should (string-match-p "ZeroDivisionError" (cadr err)))))
+
+(defun freezeman-tests--ready-shell-process ()
+  "Return a pipe process with a buffer like a ready Django shell."
+  (let ((buffer (generate-new-buffer " *freezeman-tests-shell*")))
+    (with-current-buffer buffer
+      (setq-local python-shell--first-prompt-received t))
+    (make-pipe-process :name "freezeman-tests-shell" :buffer buffer
+                       :noquery t)))
+
+(ert-deftest freezeman-tests-shell-eval-reuses-shell ()
+  "The command reuses a live shell, and starts one if it is dead."
+  (require 'python)
+  (let ((freezeman--manage-shell-process nil)
+        (starts 0)
+        (sent nil))
+    (cl-letf (((symbol-function 'freezeman--start-manage-shell)
+               (lambda (show)
+                 (should-not show)
+                 (setq starts (1+ starts))
+                 (setq freezeman--manage-shell-process
+                       (freezeman-tests--ready-shell-process))))
+              ((symbol-function 'python-shell-send-string-no-output)
+               (lambda (code process)
+                 (push (cons code process) sent)
+                 "x\nFREEZEMAN-EMACS:{\"ok\": true, \"value\": 3}")))
+      (unwind-protect
+          (progn
+            (should (equal (freezeman-manage-shell-eval "1 + 2" t) 3))
+            (should (equal (freezeman-manage-shell-eval "1 + 2" t) 3))
+            (should (= starts 1))
+            (should (eq (cdar sent) freezeman--manage-shell-process))
+            (should (string-suffix-p "(\"1 + 2\", True)\n" (caar sent)))
+            (delete-process freezeman--manage-shell-process)
+            (freezeman-manage-shell-eval "1 + 2" t)
+            (should (= starts 2)))
+        (let ((buffer (process-buffer freezeman--manage-shell-process)))
+          (delete-process freezeman--manage-shell-process)
+          (kill-buffer buffer))))))
+
+(ert-deftest freezeman-tests-shell-eval-start-timeout ()
+  "The wait for the first prompt ends with a `user-error'."
+  (require 'python)
+  (let* ((buffer (generate-new-buffer " *freezeman-tests-shell*"))
+         (process (make-pipe-process :name "freezeman-tests-shell"
+                                     :buffer buffer :noquery t)))
+    (unwind-protect
+        (should-error (freezeman--wait-for-first-prompt process 0.2)
+                      :type 'user-error)
+      (delete-process process)
+      (kill-buffer buffer))))
 
 ;;; freezeman-tests.el ends here
