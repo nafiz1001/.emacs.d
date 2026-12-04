@@ -114,3 +114,48 @@ The config runs on Linux (any distribution), macOS (GUI and terminal) and native
 - To run a program, prefer `call-process` or `make-process` with a list of arguments. A shell string for `shell-command` runs in cmd.exe on Windows.
 - If a setting uses a path that exists only on one machine, set it only if `file-directory-p` or `file-exists-p` is true.
 - To test a branch for another system, stub `executable-find` with `cl-letf` and bind `system-type` with `let` in an ERT test.
+
+### Library design (MVC)
+Design each package in `lisp/<pkg>/` as three layers: Model, View and Controller. This rule does not apply to `early-init.el` and `init.el`.
+
+- Model: the data and the rules of the domain. Example: a compose stack and the argument list of a command.
+- View: the display of Model data. Examples: buffers, text properties, faces, overlays, mode lines, `message`.
+- Controller: the link between the user or Emacs and the Model. Examples: interactive commands, keymaps, modes, hooks, timers, processes, file and network I/O, `defcustom`.
+
+Dependencies:
+- The Model does not name a View or Controller function or variable.
+- The View reads the Model. It does not change the Model.
+- The Controller calls the Model and the View.
+
+Notification (observer pattern):
+- If a change in the Model must update the View, the Model notifies subscribers. Keep the subscribers in a slot of the Model object, as a list of functions. After a change, call each subscriber with `funcall` and give it the object and an event.
+- The Controller adds View functions as subscribers. Thus the Model updates the View but does not know it.
+- Do not use Emacs hooks (`add-hook`, `run-hooks`) for Model notification.
+
+Asynchronous work:
+- Processes, timers, process filters and sentinels are Emacs-specific. Put them in the Controller.
+- Write the Model as a state machine that takes events. The Controller gives each async event to the Model (for example "output received", "process exited"). The Model changes its state and notifies its subscribers.
+- If the Model starts async work, it gets a runner function from the Controller and calls it with `funcall`. The runner calls back into the Model when the work finishes.
+
+#### Model
+- Write the Model with OOP or a DSL:
+  - OOP: `cl-defstruct` for types, `cl-defgeneric` and `cl-defmethod` for behavior that changes with the type.
+  - DSL: a macro that defines Model objects from a declarative form. Its expansion obeys the rules of this section.
+- Write the Model so that a port to Common Lisp or another Lisp-2 changes only names:
+  - Use `cl-lib` forms that have a Common Lisp equivalent (`cl-defstruct` → `defstruct`, `cl-loop` → `loop`, `cl-check-type` → `check-type`).
+  - Use `#'name` for a function argument and `funcall` or `apply` for a function value (for example a subscriber or a runner). Do not call a variable as a function by its name.
+  - Use lexical binding. Do not rely on dynamic binding of ordinary variables.
+  - Use only portable data: numbers, strings, symbols, conses, lists, vectors, structures and hash tables made with `make-hash-table`.
+  - Return values. Do not write to buffers, the echo area or files.
+  - Do not use buffers, markers, windows, frames, processes, text properties, overlays, faces, keymaps, hooks, advice, `interactive`, `defcustom` or `user-error`.
+- If the Model needs an Emacs-only function (for example `expand-file-name`, `string-join`), call it in one small named host function of the package. A port then replaces only that function. Put a comment above it: `;; Host function: Emacs-only.`
+- Signal Model errors with `error` or with a condition from `define-error`. The Controller turns them into `user-error` where the user caused them.
+- Test the Model in ERT without buffers, processes or a daemon. To test notification, add a subscriber that records its events. To test async work, give the Model a runner that calls back at once.
+
+#### View and Controller
+- Use Emacs features freely in the View and the Controller.
+- Keep them thin. If code decides something about the domain, move it into the Model.
+
+#### Layout
+- Keep each package in one file, `<pkg>.el`, with the sections `;;;; Model`, `;;;; View` and `;;;; Controller`, in this order. Size alone is not a reason to split.
+- Split a package into `<pkg>-model.el`, `<pkg>-view.el` and `<pkg>.el` (Controller and entry point) only as a second choice. Ask the user before you split.
