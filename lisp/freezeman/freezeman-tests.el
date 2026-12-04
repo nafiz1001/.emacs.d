@@ -856,6 +856,10 @@ their command."
                    (freezeman "s" freezeman-manage-shell)
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "p" freezeman-podman)
+                   (freezeman "t" freezeman-pytest)
+                   (freezeman-pytest "f" freezeman-pytest-file)
+                   (freezeman-pytest "c" freezeman-pytest-class)
+                   (freezeman-pytest "m" freezeman-pytest-function)
                    (freezeman "E" freezeman-podman-events-buffer)
                    (freezeman-podman "t" freezeman-podman-dev-shell)
                    (freezeman-podman "D" freezeman-podman-db-psql)))
@@ -1130,5 +1134,169 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                               events))
       (should (string-match-p "Output in \\*freezeman install tools\\*" events))))
   (kill-buffer "*freezeman install tools*"))
+
+;;;; pytest
+
+(defconst freezeman-tests--python-tests "import pytest
+
+
+class SampleTestCase(TestCase):
+    x = 1
+
+    @pytest.mark.slow
+    def test_one(self):
+        def helper():
+            return 1
+        sql = \"\"\"
+def fake():
+    pass_in_string
+\"\"\"
+        self.assertEqual(helper(), 1)
+
+
+async def test_async():
+    pass
+
+
+class Outer:
+    class TestInner:
+        def test_deep(self):
+            pass
+"
+  "Python test file with class-based and function-based tests.")
+
+(defmacro freezeman-tests--with-python-tests (file &rest body)
+  "Run BODY in a `python-ts-mode' buffer of the sample tests that visits FILE.
+Fail if the Python grammar is missing."
+  (declare (indent 1))
+  `(progn
+     (should (treesit-language-available-p 'python))
+     (with-temp-buffer
+       (insert freezeman-tests--python-tests)
+       (delay-mode-hooks (python-ts-mode))
+       (setq buffer-file-name ,file)
+       (unwind-protect
+           (progn ,@body)
+         (setq buffer-file-name nil)))))
+
+(defun freezeman-tests--goto (text)
+  "Move point to the start of the first TEXT in the buffer."
+  (goto-char (point-min))
+  (search-forward text)
+  (goto-char (match-beginning 0)))
+
+(defun freezeman-tests--scopes-at (text)
+  "Return the test scopes at the start of the first TEXT in the buffer."
+  (freezeman-tests--goto text)
+  (freezeman--test-scopes-at-point))
+
+(ert-deftest freezeman-tests-model-test-node-id ()
+  (let ((method '((class . "A") (def . "test_m")))
+        (helper '((class . "A") (def . "test_m") (def . "helper")))
+        (nested '((class . "Outer") (class . "Inner") (def . "test_d")))
+        (function '((def . "test_f") (def . "helper"))))
+    (should (equal (freezeman--test-node-id "t.py" method 'file) "t.py"))
+    (should (equal (freezeman--test-node-id "t.py" method 'class) "t.py::A"))
+    (should (equal (freezeman--test-node-id "t.py" method 'function)
+                   "t.py::A::test_m"))
+    (should (equal (freezeman--test-node-id "t.py" helper 'function)
+                   "t.py::A::test_m"))
+    (should (equal (freezeman--test-node-id "t.py" nested 'class)
+                   "t.py::Outer::Inner"))
+    (should (equal (freezeman--test-node-id "t.py" nested 'function)
+                   "t.py::Outer::Inner::test_d"))
+    (should (equal (freezeman--test-node-id "t.py" function 'function)
+                   "t.py::test_f"))
+    (should (equal (freezeman--test-node-id "t.py" nil 'file) "t.py"))))
+
+(ert-deftest freezeman-tests-model-test-node-id-errors ()
+  (should-error (freezeman--test-node-id "t.py" '((def . "test_f")) 'class)
+                :type 'freezeman-no-test-at-point)
+  (should-error (freezeman--test-node-id "t.py" '((class . "A")) 'function)
+                :type 'freezeman-no-test-at-point)
+  (should-error (freezeman--test-node-id "t.py" nil 'function)
+                :type 'freezeman-no-test-at-point))
+
+(ert-deftest freezeman-tests-test-scopes-at-point ()
+  (freezeman-tests--with-python-tests nil
+    (should (equal (freezeman-tests--scopes-at "self.assertEqual")
+                   '((class . "SampleTestCase") (def . "test_one"))))
+    (should (equal (freezeman-tests--scopes-at "return 1")
+                   '((class . "SampleTestCase") (def . "test_one")
+                     (def . "helper"))))
+    (should (equal (freezeman-tests--scopes-at "@pytest.mark.slow")
+                   '((class . "SampleTestCase") (def . "test_one"))))
+    (should (equal (freezeman-tests--scopes-at "x = 1")
+                   '((class . "SampleTestCase"))))
+    ;; "def fake" is text of a string, not a scope.
+    (should (equal (freezeman-tests--scopes-at "pass_in_string")
+                   '((class . "SampleTestCase") (def . "test_one"))))
+    (should (equal (freezeman-tests--scopes-at "async def")
+                   '((def . "test_async"))))
+    (should (equal (freezeman-tests--scopes-at "def test_deep")
+                   '((class . "Outer") (class . "TestInner")
+                     (def . "test_deep"))))
+    (should (equal (freezeman-tests--scopes-at "import pytest") nil))))
+
+(ert-deftest freezeman-tests-test-scopes-no-parser ()
+  "The commands at point need the tree-sitter parser of Python."
+  (let ((freezeman-project-root "/srv/freezeman/"))
+    (with-temp-buffer
+      (insert freezeman-tests--python-tests)
+      (delay-mode-hooks (python-mode))
+      (setq buffer-file-name "/srv/freezeman/backend/tests/test_a.py")
+      (unwind-protect
+          (should-error (freezeman-pytest-class nil) :type 'user-error)
+        (setq buffer-file-name nil)))))
+
+(defmacro freezeman-tests--with-pytest-dry-run (&rest body)
+  "Run BODY in a dry run, in a checkout with a backend/ directory.
+`file-in-directory-p' needs the directories to exist.  Bind `root' and
+`backend' (with no trailing slash)."
+  (declare (indent 0))
+  `(freezeman-tests--with-checkout t
+     (let ((freezeman-project-root root)
+           (freezeman-podman-dry-run t)
+           (backend (file-name-concat root "backend")))
+       (freezeman-podman-tests--kill-events-buffers)
+       (cl-letf (((symbol-function 'message) #'ignore))
+         (unwind-protect
+             (progn ,@body)
+           (freezeman-podman-tests--kill-events-buffers))))))
+
+(defun freezeman-tests--pytest-tail (backend node-id)
+  "Return the words that end a pytest command with -x in BACKEND on NODE-ID."
+  (list "exec" "-T" "--workdir" backend "dev" "python" "-m" "pytest" "-x"
+        node-id))
+
+(ert-deftest freezeman-tests-pytest-commands ()
+  "The commands run pytest in backend/ of `dev', on a path relative to it."
+  (freezeman-tests--with-pytest-dry-run
+    (let ((file (file-name-concat backend "fms_core" "tests" "test_sample.py"))
+          (path "fms_core/tests/test_sample.py"))
+      (freezeman-tests--with-python-tests file
+        (freezeman-tests--goto "return 1")
+        (pcase-dolist (`(,command ,node-id)
+                       `((freezeman-pytest-file ,path)
+                         (freezeman-pytest-class ,(concat path "::SampleTestCase"))
+                         (freezeman-pytest-function
+                          ,(concat path "::SampleTestCase::test_one"))))
+          (let ((words (funcall command '("-x"))))
+            (should (equal (car words) "podman-compose"))
+            (should (equal (last words 10)
+                           (freezeman-tests--pytest-tail backend node-id)))))
+        (freezeman-tests--goto "pass\n")
+        (should-error (freezeman-pytest-class '("-x")) :type 'user-error)
+        (let ((words (freezeman-pytest-function '("-x"))))
+          (should (equal (last words 10)
+                         (freezeman-tests--pytest-tail
+                          backend (concat path "::test_async")))))))))
+
+(ert-deftest freezeman-tests-pytest-outside-backend ()
+  "A file outside backend/ has no tests to run."
+  (freezeman-tests--with-pytest-dry-run
+    (let ((file (file-name-concat root "frontend" "a.py")))
+      (freezeman-tests--with-python-tests file
+        (should-error (freezeman-pytest-file nil) :type 'user-error)))))
 
 ;;; freezeman-tests.el ends here

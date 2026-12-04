@@ -23,6 +23,11 @@
 ;; - `freezeman-podman': a transient menu for the podman and
 ;;   podman-compose commands of the container stack (see below).  p in
 ;;   `freezeman' opens it.
+;; - `freezeman-pytest': a transient menu that runs the backend tests
+;;   with pytest, in a compilation buffer "*freezeman pytest*".  It runs
+;;   the file of the buffer, the test class at point or the test method
+;;   or function at point.  t in `freezeman' opens it.  The commands at
+;;   point need the tree-sitter parser of Python (`python-ts-mode').
 ;;
 ;; All of them, but the menus, run in the `dev' container of
 ;; oci/compose.dev.yaml (see oci/DEVELOPMENT.md of the checkout).  They
@@ -100,7 +105,8 @@
 ;;
 ;; The file has three sections, as the rule "Library design (MVC)" of
 ;; AGENTS.md says.  ";;;; Model" has the stacks, the commands, the steps
-;; of a restore and the rules that read an ESLint result.  It reads no
+;; of a restore, the rules that read an ESLint result and the rules that
+;; make a pytest node id.  It reads no
 ;; user option.  ";;;; View" has the text and the Flymake diagnostics
 ;; that the user sees.  ";;;; Controller" has the user options, the
 ;; interactive commands, the menus and the code that calls Emacs and
@@ -125,6 +131,7 @@
 (require 'cl-lib)
 (require 'flymake)
 (require 'transient)
+(require 'treesit)
 (require 'podman-runner)
 
 (defvar eglot-server-programs)
@@ -138,6 +145,7 @@
 (defvar sql-database)
 (defvar sql-port)
 (defvar sql-default-directory)
+(defvar compilation-buffer-name-function)
 
 ;;;; Model
 
@@ -453,6 +461,60 @@ The container steps use -T, because they run without a pty."
          (reset-steps (and reset-role (list step-reset))))
     (append steps migrate-steps reset-steps)))
 
+;;;;; Tests
+
+(define-error 'freezeman-no-test-at-point "No test at point")
+
+;; Host function: Emacs-only.
+(defun freezeman--join (strings separator)
+  "Return STRINGS joined with SEPARATOR between them, as one string."
+  (string-join strings separator))
+
+(defun freezeman--signal-no-test (text)
+  "Signal `freezeman-no-test-at-point' with the message TEXT."
+  (let ((data (list text)))
+    (signal 'freezeman-no-test-at-point data)))
+
+;; lisp/freezeman/freezeman-tests.el tests the node ids.
+(defun freezeman--test-node-id (path scopes level)
+  "Return the pytest node id of the test at LEVEL in the file PATH.
+SCOPES is the list of the scopes around the test, outermost first.  Each
+scope is (KIND . NAME).  KIND is `class' or `def'.  LEVEL is `file',
+`class' or `function'.  At `class', the node is the leading classes of
+SCOPES.  At `function', it is the leading classes and the first `def'
+after them.  The scopes inside that `def' are not tests.  Signal
+`freezeman-no-test-at-point' if SCOPES has no node of LEVEL."
+  (let* ((classes (cl-loop for (kind . name) in scopes
+                           while (eq kind 'class)
+                           collect name))
+         (after-classes (nthcdr (length classes) scopes))
+         ;; The first scope that is not a class is a `def'.
+         (test-function (car after-classes))
+         (names (cl-ecase level
+                  (file nil)
+                  (class
+                   (or classes
+                       (freezeman--signal-no-test "No test class at point")))
+                  (function
+                   (if test-function
+                       (let ((function-name (list (cdr test-function))))
+                         (append classes function-name))
+                     (freezeman--signal-no-test
+                      "No test function or method at point")))))
+         (parts (cons path names)))
+    (freezeman--join parts "::")))
+
+;; -T: `compile' gives the process no pty.
+(defun freezeman--pytest-command (stack backend flags node-id)
+  "Return the command that runs pytest on NODE-ID in `dev' of STACK.
+BACKEND is the directory of pytest.ini in the container.  FLAGS are the
+flags of pytest."
+  (let* ((head (list "python" "-m" "pytest"))
+         (tail (list node-id))
+         (words (append head flags tail)))
+    (podman-runner-exec stack :service "dev" :tty nil
+                        :container-workdir backend :command words)))
+
 ;;;; View
 
 (defun freezeman--stack-description (kind)
@@ -502,6 +564,10 @@ Stay on LINE if COLUMN is after its end."
          (text (plist-get finding :text)))
     (flymake-make-diagnostic (current-buffer) (car region) (cdr region)
                              type text)))
+
+(defun freezeman--pytest-buffer-name (_mode)
+  "Return the name of the buffer of the pytest runs, for `compile'."
+  "*freezeman pytest*")
 
 ;;;; Controller
 
@@ -974,6 +1040,125 @@ newer run."
               (freezeman--report-eslint run output source report-fn)))
         (kill-buffer output)))))
 
+;;;;; Tests
+
+;; lisp/freezeman/freezeman-tests.el tests the scopes at point and the
+;; pytest commands.
+
+(defconst freezeman--test-scope-kinds
+  '(("class_definition" . class)
+    ("function_definition" . def))
+  "Python tree-sitter node types that open a test scope, with their kind.
+\"async def\" is a function_definition too.")
+
+(defun freezeman--test-scope-node (node child)
+  "Return the node of the scope that NODE opens, or nil.
+CHILD is the child of NODE that the walk up from point came from."
+  (let ((type (treesit-node-type node)))
+    (cond
+     ((assoc type freezeman--test-scope-kinds) node)
+     ;; On a decorator, point is in the decorated_definition but not in
+     ;; its definition.
+     ((equal type "decorated_definition")
+      (let ((definition (treesit-node-child-by-field-name node "definition")))
+        (unless (treesit-node-eq definition child)
+          definition))))))
+
+(defun freezeman--test-scope (node)
+  "Return the scope (KIND . NAME) of NODE, a scope node."
+  (let* ((type (treesit-node-type node))
+         (kind-entry (assoc type freezeman--test-scope-kinds))
+         (kind (cdr kind-entry))
+         (name-node (treesit-node-child-by-field-name node "name"))
+         (name (treesit-node-text name-node t)))
+    (cons kind name)))
+
+(defun freezeman--test-scopes-at-point ()
+  "Return the classes and functions around point, outermost first.
+Each element is (KIND . NAME), as `freezeman--test-node-id' takes them.
+Signal a `user-error' if the buffer has no Python tree-sitter parser."
+  (unless (and (treesit-available-p)
+               (treesit-parser-list nil 'python))
+    (user-error "This needs the tree-sitter parser of Python.  Use python-ts-mode"))
+  (let ((node (treesit-node-at (point) 'python))
+        (child nil)
+        (scopes nil))
+    (while node
+      (let ((scope-node (freezeman--test-scope-node node child)))
+        (when scope-node
+          (let ((scope (freezeman--test-scope scope-node)))
+            (push scope scopes))))
+      (setq child node
+            node (treesit-node-parent node)))
+    scopes))
+
+(defun freezeman--pytest-node-id (level backend)
+  "Return the pytest node id of the test at LEVEL in this buffer.
+LEVEL is `file', `class' or `function'.  The path of the node id is
+relative to BACKEND.  Signal a `user-error' if there is no such test."
+  (let* ((path (file-relative-name buffer-file-name backend))
+         (scopes (unless (eq level 'file)
+                   (freezeman--test-scopes-at-point))))
+    (condition-case err
+        (freezeman--test-node-id path scopes level)
+      (freezeman-no-test-at-point
+       (let ((text (cadr err)))
+         (user-error "%s" text))))))
+
+(defun freezeman--pytest-run (level flags)
+  "Run pytest with FLAGS in `dev' on the test at LEVEL of this buffer.
+LEVEL is `file', `class' or `function'.  In a dry run, start nothing and
+return the list of words."
+  (let* ((root (freezeman--root))
+         (backend (expand-file-name "backend/" root)))
+    (unless (and buffer-file-name
+                 (file-in-directory-p buffer-file-name backend))
+      (user-error "This buffer does not visit a file in %s" backend))
+    (let* ((node-id (freezeman--pytest-node-id level backend))
+           (stack (freezeman--current-dev-stack root))
+           ;; The checkout has the same path in `dev'.
+           (container-backend (directory-file-name backend))
+           (command (freezeman--pytest-command stack container-backend
+                                               flags node-id)))
+      (if freezeman-podman-dry-run
+          (podman-runner-dry-run command :detail "(dev)")
+        (freezeman--ensure-dev root)
+        (let ((headline (format "(dev) %s" node-id))
+              (command-line (podman-runner-shell-command command))
+              ;; pytest prints the file names relative to backend/.  So
+              ;; compilation-mode finds them from there.
+              (default-directory backend)
+              (compilation-buffer-name-function
+               #'freezeman--pytest-buffer-name))
+          ;; compile starts the process.  Log the command that it gets.
+          (podman-runner-log stack :kind "pytest" :headline headline
+                             :body command-line)
+          (compile command-line))))))
+
+;;;###autoload
+(defun freezeman-pytest-file (flags)
+  "Run pytest with FLAGS in `dev' on the file of this buffer."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-run 'file flags))
+
+;;;###autoload
+(defun freezeman-pytest-class (flags)
+  "Run pytest with FLAGS in `dev' on the test class at point."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-run 'class flags))
+
+;;;###autoload
+(defun freezeman-pytest-function (flags)
+  "Run pytest with FLAGS in `dev' on the test method or function at point."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-run 'function flags))
+
 ;;;;; Compose commands
 
 (defun freezeman-podman--compose (words)
@@ -1285,6 +1470,21 @@ the application its development settings after it."
     ("D" "psql in db (SQLi)" freezeman-podman-db-psql)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])
 
+;;;###autoload (autoload 'freezeman-pytest "freezeman" nil t)
+(transient-define-prefix freezeman-pytest ()
+  "Run the Freezeman backend tests with pytest in `dev'."
+  ["Flags"
+   ("-x" "Stop at the first failure" "--exitfirst")
+   ("-v" "Verbose" "-v")
+   ("-l" "Only the last failures" "--lf")
+   ("-s" "No output capture" "-s")
+   ("-r" "Reuse the test database" "--reuse-db")
+   ("-n" "Parallel (pytest-xdist)" "--numprocesses=auto")]
+  ["Run"
+   ("f" "File of the buffer" freezeman-pytest-file)
+   ("c" "Class at point" freezeman-pytest-class)
+   ("m" "Method or function at point" freezeman-pytest-function)])
+
 ;; lisp/freezeman/freezeman-tests.el tests this menu.
 ;; Events buffer is also here, because the buffer logs the commands of
 ;; both menus.
@@ -1298,6 +1498,7 @@ the application its development settings after it."
    ["Tools"
     ("i" "Install the language servers" freezeman-install-tools)
     ("p" "Podman..." freezeman-podman)
+    ("t" "Tests (pytest)..." freezeman-pytest)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])
 
 (provide 'freezeman)
