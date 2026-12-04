@@ -144,9 +144,7 @@
 ;; The Model has the data and the rules of Freezeman: the stacks, the
 ;; commands, the steps of a restore and the reading of the ESLint result.
 ;; It never reads a user option or `freezeman-podman-stack'.  The
-;; Controller gives it their values as arguments.  podman-runner gives it
-;; the host functions that it needs (`podman-runner--format' and
-;; `podman-runner--trim').
+;; Controller gives it their values as arguments.
 
 (defconst freezeman-podman--project "freezeman"
   "Name of the compose project of Freezeman.")
@@ -184,6 +182,21 @@ exec npm i -g --prefix /opt/lsp basedpyright typescript-language-server \\
   "Return the file name made of the path PARTS."
   (apply #'file-name-concat parts))
 
+;; Host function: Emacs-only.
+(defun freezeman--concat (&rest strings)
+  "Return the STRINGS joined with nothing between them, as one string."
+  (apply #'concat strings))
+
+;; Host function: Emacs-only.
+(defun freezeman--format (control &rest arguments)
+  "Return the string that CONTROL makes from ARGUMENTS, as `format' does."
+  (apply #'format control arguments))
+
+;; Host function: Emacs-only.
+(defun freezeman--trim (text)
+  "Return TEXT without the white space at its ends."
+  (string-trim text))
+
 ;;;;; Stacks
 
 ;; lisp/freezeman/freezeman-tests.el tests the files of this stack.
@@ -194,7 +207,8 @@ EXTRA-FILES.  A relative extra file is relative to ROOT."
   (let* ((oci (freezeman--path-join root "oci"))
          (prod (freezeman--path-join oci "compose.prod.yaml"))
          (dev (freezeman--path-join oci "compose.dev.yaml"))
-         (files (append (list prod dev) extra-files)))
+         (base (list prod dev))
+         (files (append base extra-files)))
     (podman-runner-stack :workdir root :files files
                          :project freezeman-podman--project)))
 
@@ -243,9 +257,9 @@ stack has no \"dev\" service for them to override."
 (defun freezeman--tools-check-command (stack)
   "Return the command that checks the tools in `dev' of STACK.
 The tools are the language servers and eslint_d."
-  (let ((script (concat "command -v basedpyright-langserver"
-                        " && command -v typescript-language-server"
-                        " && command -v eslint_d")))
+  (let ((script (freezeman--concat "command -v basedpyright-langserver"
+                                   " && command -v typescript-language-server"
+                                   " && command -v eslint_d")))
     (freezeman--dev-exec-no-pty stack "sh" "-c" script)))
 
 ;; A list of words, not a shell command, so that no shell of the host
@@ -280,9 +294,11 @@ The tools are the language servers and eslint_d."
 ;; db container has POSTGRES_DB from .env.
 (defun freezeman--psql-command (stack)
   "Return the command that runs psql in `db' of STACK, as postgres."
-  (let ((script (concat "stty -echo && exec psql --no-readline"
-                        " -P pager=off -U postgres -d \"$POSTGRES_DB\"")))
-    (podman-runner-exec stack :service "db" :command (list "sh" "-c" script))))
+  (let* ((script (freezeman--concat
+                  "stty -echo && exec psql --no-readline"
+                  " -P pager=off -U postgres -d \"$POSTGRES_DB\""))
+         (words (list "sh" "-c" script)))
+    (podman-runner-exec stack :service "db" :command words)))
 
 (defun freezeman--language-server (python)
   "Return the name of the language server.  If PYTHON is non-nil, it is Python's."
@@ -324,7 +340,8 @@ SUBCOMMAND is exec or run.  FLAGS are the flags of the subcommand."
 
 (defun freezeman--color-logs-args (containers)
   "Return the \"podman\" arguments that follow the colored logs of CONTAINERS."
-  (append (list "logs" "-f" "--names" "--color") containers))
+  (let ((head (list "logs" "-f" "--names" "--color")))
+    (append head containers)))
 
 ;;;;; ESLint results
 
@@ -336,27 +353,29 @@ it is about the whole file, for example \"File ignored\"."
   (let ((findings nil))
     (dolist (result results)
       (dolist (message (plist-get result :messages))
-        (when (plist-get message :line)
-          (let* ((severity (plist-get message :severity))
-                 (rule (plist-get message :ruleId))
-                 (text (plist-get message :message))
-                 (full-text (if rule
-                                (podman-runner--format "%s [%s]" text rule)
-                              text))
-                 (finding (list :line (plist-get message :line)
-                                :column (or (plist-get message :column) 1)
-                                :end-line (plist-get message :endLine)
-                                :end-column (plist-get message :endColumn)
-                                :type (if (eql severity 2) :error :warning)
-                                :text full-text)))
-            (push finding findings)))))
+        (let ((line (plist-get message :line)))
+          (when line
+            (let* ((column (or (plist-get message :column) 1))
+                   (end-line (plist-get message :endLine))
+                   (end-column (plist-get message :endColumn))
+                   (severity (plist-get message :severity))
+                   (type (if (eql severity 2) :error :warning))
+                   (rule (plist-get message :ruleId))
+                   (text (plist-get message :message))
+                   (full-text (if rule
+                                  (freezeman--format "%s [%s]" text rule)
+                                text))
+                   (finding (list :line line :column column
+                                  :end-line end-line :end-column end-column
+                                  :type type :text full-text)))
+              (push finding findings))))))
     (nreverse findings)))
 
 (defun freezeman--eslint-parsable-p (signaled status)
   "Return non-nil if an ESLint run that ended has a result in its output.
 SIGNALED is non-nil if a signal ended it.  STATUS is its exit status.
 ESLint exits with 1 if it finds errors."
-  (and (not signaled) (memq status '(0 1)) t))
+  (and (not signaled) (member status '(0 1)) t))
 
 (defun freezeman--eslint-outcome (signaled status results stderr-text)
   "Return the outcome of an ESLint run that ended.
@@ -365,9 +384,10 @@ the signal number.  RESULTS is the parsed JSON of its output.
 STDERR-TEXT is its standard error.  The outcome is `(:findings LIST)', or
 `(:panic TEXT)' if the run failed."
   (if (freezeman--eslint-parsable-p signaled status)
-      (list :findings (freezeman--eslint-findings results))
-    (let* ((text (podman-runner--trim stderr-text))
-           (explanation (podman-runner--format
+      (let ((findings (freezeman--eslint-findings results)))
+        (list :findings findings))
+    (let* ((text (freezeman--trim stderr-text))
+           (explanation (freezeman--format
                          "eslint_d in dev failed (%s): %s" status text)))
       (list :panic explanation))))
 
@@ -390,25 +410,28 @@ The container steps use -T, because they run without a pty."
                  :command '("pg_isready" "-h" "127.0.0.1" "-U" "postgres"
                             "-d" "fms")))
          ;; The dump has the role postgres.  The server has it already.
-         (restore-script (concat "gunzip -c"
-                                 " | grep -vE '^(CREATE|ALTER) ROLE postgres[ ;]'"
-                                 " | psql -U postgres -d postgres"))
+         (restore-script (freezeman--concat
+                          "gunzip -c"
+                          " | grep -vE '^(CREATE|ALTER) ROLE postgres[ ;]'"
+                          " | psql -U postgres -d postgres"))
          (restore (podman-runner-exec
                    stack :service "db" :tty nil
                    :command (list "sh" "-c" restore-script)))
          (up-all (podman-runner-compose stack "up" "-d"))
-         (migrate-script (concat "cd backend && python manage.py migrate"
-                                 " && python manage.py createinitialrevisions"))
+         (migrate-script (freezeman--concat
+                          "cd backend && python manage.py migrate"
+                          " && python manage.py createinitialrevisions"))
          (migrate-command (podman-runner-exec
                            stack :service "dev" :tty nil
                            :command (list "sh" "-c" migrate-script)))
          ;; The db container has these variables from .env, so Emacs
          ;; never reads the password.
-         (role-script (concat "psql -U postgres -d postgres"
-                              " -c \"ALTER ROLE \\\"$FMS_DB_USER\\\" LOGIN CREATEDB"
-                              " PASSWORD '$FMS_DB_PASSWORD'\""
-                              " -c \"ALTER DATABASE \\\"$POSTGRES_DB\\\""
-                              " OWNER TO \\\"$FMS_DB_USER\\\"\""))
+         (role-script (freezeman--concat
+                       "psql -U postgres -d postgres"
+                       " -c \"ALTER ROLE \\\"$FMS_DB_USER\\\" LOGIN CREATEDB"
+                       " PASSWORD '$FMS_DB_PASSWORD'\""
+                       " -c \"ALTER DATABASE \\\"$POSTGRES_DB\\\""
+                       " OWNER TO \\\"$FMS_DB_USER\\\"\""))
          (reset-command (podman-runner-exec
                          stack :service "db" :tty nil
                          :command (list "sh" "-c" role-script)))
@@ -785,10 +808,11 @@ after the container is created again.  The output is in the buffer
 (defun freezeman--on-install-tools-event (_run event)
   "Report the end of the npm run of `freezeman-install-tools'.
 EVENT is an event of the run."
-  (when (eq (car event) :ended)
-    (let ((succeeded (eql (nth 1 event) 0)))
-      (freezeman--install-tools-report succeeded
-                                       freezeman--install-tools-buffer))))
+  (pcase event
+    (`(:ended ,status)
+     (let ((succeeded (eql status 0)))
+       (freezeman--install-tools-report succeeded
+                                        freezeman--install-tools-buffer)))))
 
 (defun freezeman--check-tools (root)
   "Signal a `user-error' if a tool is missing in `dev' of ROOT.
@@ -913,7 +937,8 @@ Call REPORT-FN with the diagnostics."
 (defun freezeman--report-eslint (run output source report-fn)
   "Give the result of the ended ESLint RUN to REPORT-FN.
 OUTPUT is the buffer of its output.  SOURCE is the checked buffer."
-  (let* ((signaled (eq (podman-runner-run-state run) :signaled))
+  (let* ((state (podman-runner-run-state run))
+         (signaled (eq state :signaled))
          (status (podman-runner-run-code run))
          (stderr-text (podman-runner-run-stderr run))
          (results (and (freezeman--eslint-parsable-p signaled status)
@@ -934,7 +959,8 @@ OUTPUT is the buffer of its output.  SOURCE is the checked buffer."
   "Report the result of the ESLint RUN to Flymake when it ends.
 EVENT is an event of RUN.  Ignore the result if the buffer started a
 newer run."
-  (when (eq (car event) :ended)
+  (when (let ((kind (car event)))
+          (eq kind :ended))
     (let* ((request (gethash run freezeman--eslint-requests))
            (source (plist-get request :source))
            (report-fn (plist-get request :report-fn))

@@ -459,8 +459,14 @@ If QUIET is non-nil, the run is quiet."
 (defun podman-runner-tests--instant-runner (chain _step delay)
   "Runner of a chain that ends the step at once with the next status."
   (push delay podman-runner-tests--delays)
-  (let ((status (pop podman-runner-tests--statuses)))
-    (podman-runner-chain-handle chain (list :exited status))))
+  (podman-runner-chain-handle chain '(:started))
+  (let* ((status (pop podman-runner-tests--statuses))
+         (event (list :exited status)))
+    (podman-runner-chain-handle chain event)))
+
+(defun podman-runner-tests--waiting-runner (_chain _step delay)
+  "Runner of a chain that saves DELAY and starts nothing, as a timer waits."
+  (push delay podman-runner-tests--delays))
 
 (defun podman-runner-tests--chain (steps)
   "Return a chain of STEPS with the instant runner and a recording subscriber."
@@ -555,6 +561,22 @@ If QUIET is non-nil, the run is quiet."
     (podman-runner-chain-start chain)
     (should (eq (podman-runner-chain-state chain) :failed))
     (should (equal (podman-runner-tests--step-kinds) '("step 1/2")))))
+
+(ert-deftest podman-runner-tests-chain-retry-announced-at-start ()
+  "A retry has no :step event until the runner tells its start."
+  (let* ((steps (podman-runner-tests--steps 1 :retry 3 :retry-delay 2))
+         (chain (podman-runner-tests--chain steps)))
+    (setf (podman-runner-chain-runner chain)
+          #'podman-runner-tests--waiting-runner)
+    (podman-runner-chain-start chain)
+    (should (null (podman-runner-tests--step-kinds)))
+    (podman-runner-chain-handle chain '(:started))
+    (podman-runner-chain-handle chain '(:exited 1))
+    (should (equal (podman-runner-tests--step-kinds) '("step 1/1")))
+    (should (equal podman-runner-tests--delays '(2 0)))
+    (podman-runner-chain-handle chain '(:started))
+    (should (equal (podman-runner-tests--step-kinds)
+                   '("step 1/1" "retry 2/3")))))
 
 (ert-deftest podman-runner-tests-chain-needs-steps ()
   (should-error (podman-runner-chain :steps nil :label "x")

@@ -125,6 +125,11 @@
   (mapconcat #'identity words separator))
 
 ;; Host function: Emacs-only.
+(defun podman-runner--concat (&rest strings)
+  "Return the STRINGS joined with nothing between them, as one string."
+  (apply #'concat strings))
+
+;; Host function: Emacs-only.
 (defun podman-runner--lines (text)
   "Return the non-empty lines of TEXT."
   (split-string text "\n" t))
@@ -157,13 +162,16 @@ is a list whose first element is a keyword.")
 (cl-defmethod podman-runner-subscribe ((object podman-runner-observable)
                                        function)
   (let* ((subscribers (podman-runner-observable-subscribers object))
-         (added (append subscribers (list function))))
+         (new (list function))
+         (added (append subscribers new)))
     (setf (podman-runner-observable-subscribers object) added)))
 
-(defun podman-runner--notify (object event)
-  "Call each subscriber of OBJECT with OBJECT and EVENT."
-  (dolist (subscriber (podman-runner-observable-subscribers object))
-    (funcall subscriber object event)))
+(defun podman-runner--notify (object kind &rest arguments)
+  "Call each subscriber of OBJECT with OBJECT and the event (KIND . ARGUMENTS).
+KIND is a keyword."
+  (let ((event (cons kind arguments)))
+    (dolist (subscriber (podman-runner-observable-subscribers object))
+      (funcall subscriber object event))))
 
 ;;;;; Stacks and commands
 
@@ -284,8 +292,10 @@ the compose files are the same in each command.  Example:
 
 (defun podman-runner--option-p (word)
   "Return non-nil if the command line word WORD is an option."
-  (and (> (length word) 0)
-       (eql (aref word 0) ?-)))
+  (let ((size (length word)))
+    (and (> size 0)
+         (let ((first-char (aref word 0)))
+           (eql first-char ?-)))))
 
 (defun podman-runner-subcommand (cmd)
   "Return the subcommand name of CMD, for example \"up\" or \"volume rm\".
@@ -334,7 +344,7 @@ CONTAINER-WORKDIR is non-nil, it is the directory in the container."
 (defun podman-runner--project-label (project)
   "Return the podman label filter of the compose PROJECT."
   (cl-check-type project string)
-  (concat "label=io.podman.compose.project=" project))
+  (podman-runner--concat "label=io.podman.compose.project=" project))
 
 (cl-defun podman-runner-containers-command (stack &key all)
   "Return the command that lists the names of the containers of STACK.
@@ -354,7 +364,8 @@ stopped containers."
   (cl-check-type service string)
   (let* ((project (podman-runner-stack-project stack))
          (project-label (podman-runner--project-label project))
-         (service-label (concat "label=com.docker.compose.service=" service)))
+         (service-label (podman-runner--concat
+                         "label=com.docker.compose.service=" service)))
     (podman-runner-podman stack "ps" "--format" "{{.Names}}"
                           "--filter" project-label
                           "--filter" service-label)))
@@ -394,17 +405,20 @@ with no inactive profile."
 PS-OUTPUT is the output of `podman-runner-state-command'.  Each line is
 \"STATE,LABEL,LABEL,\".  A label is the field before a comma, so the
 text after the last comma is not a label."
-  (let ((wanted (concat "com.docker.compose.service=" service)))
-    (cl-loop for line in (podman-runner--lines ps-output)
+  (let ((wanted (podman-runner--concat "com.docker.compose.service=" service))
+        (lines (podman-runner--lines ps-output)))
+    (cl-loop for line in lines
              for fields = (podman-runner--comma-fields line)
-             for labels = (butlast (cdr fields))
-             thereis (and (equal (car fields) "running")
+             for state = (car fields)
+             for after-state = (cdr fields)
+             for labels = (butlast after-state)
+             thereis (and (equal state "running")
                           (member wanted labels)
                           t))))
 
 (defun podman-runner--tramp-directory (container directory)
   "Return the TRAMP name of DIRECTORY in the podman CONTAINER."
-  (concat "/podman:" container ":" directory))
+  (podman-runner--concat "/podman:" container ":" directory))
 
 ;;;;; Results and steps
 
@@ -418,7 +432,8 @@ STDERR (strings)."
 (defun podman-runner-result-ok-p (result)
   "Return non-nil if the exit status of RESULT is 0."
   (cl-check-type result podman-runner-result)
-  (eql (podman-runner-result-status result) 0))
+  (let ((status (podman-runner-result-status result)))
+    (eql status 0)))
 
 (cl-defstruct (podman-runner-step
                (:constructor podman-runner--make-step)
@@ -459,7 +474,8 @@ follows."
          (error-entry (podman-runner--make-entry :kind "stderr"
                                                  :headline short
                                                  :body stderr)))
-    (if (> (length stderr) 0)
+    (if (let ((size (length stderr)))
+          (> size 0))
         (list sync error-entry)
       (list sync))))
 
@@ -517,15 +533,16 @@ If QUIET is non-nil, the run logs only a failure."
          (old (podman-runner-run-stderr run))
          (entry (podman-runner--make-entry :kind "stderr" :headline short
                                            :body text)))
-    (setf (podman-runner-run-stderr run) (concat old text))
-    (podman-runner--notify run (list :entry entry))
-    (podman-runner--notify run (list :stderr text))))
+    (setf (podman-runner-run-stderr run) (podman-runner--concat old text))
+    (podman-runner--notify run :entry entry)
+    (podman-runner--notify run :stderr text)))
 
 (defun podman-runner--run-ended-event (run signaled code)
   "Tell the subscribers of RUN that its process ended.
 SIGNALED is non-nil if a signal ended it.  CODE is the exit status or the
 signal number.  Ignore the event if RUN has ended already."
-  (when (eq (podman-runner-run-state run) :running)
+  (when (let ((state (podman-runner-run-state run)))
+          (eq state :running))
     (let* ((cmd (podman-runner-run-command run))
            (quiet (podman-runner-run-quiet run))
            (short (podman-runner--headline cmd))
@@ -539,16 +556,16 @@ signal number.  Ignore the event if RUN has ended already."
            ;; linter.  A linter exits with 1 if it finds errors in the
            ;; code, and a new check kills the earlier process with a
            ;; signal.  These normal ends would fill the events log.
-           (failed (and (not signaled) (not (memq code '(0 1))))))
+           (failed (and (not signaled) (not (member code '(0 1))))))
       (setf (podman-runner-run-state run) (if signaled :signaled :exited))
       (setf (podman-runner-run-code run) code)
       (when (or (not quiet) failed)
-        (podman-runner--notify run (list :entry entry)))
+        (podman-runner--notify run :entry entry))
       (unless quiet
-        (podman-runner--notify run (list :status-line line)))
+        (podman-runner--notify run :status-line line))
       ;; Last, so that a subscriber of the caller sees the whole standard
       ;; error.
-      (podman-runner--notify run (list :ended status)))))
+      (podman-runner--notify run :ended status))))
 
 ;; lisp/podman-runner/podman-runner-tests.el tests the events.
 (defun podman-runner-run-handle (run event)
@@ -558,9 +575,12 @@ state and tells its subscribers: `(:entry ENTRY)' for the log,
 `(:stderr TEXT)', `(:status-line LINE)' and, last, `(:ended STATUS)'."
   (cl-check-type run podman-runner-run)
   (cl-ecase (car event)
-    (:stderr (podman-runner--run-stderr-event run (nth 1 event)))
-    (:ended (podman-runner--run-ended-event run (nth 1 event)
-                                            (nth 2 event)))))
+    (:stderr
+     (cl-destructuring-bind (text) (cdr event)
+       (podman-runner--run-stderr-event run text)))
+    (:ended
+     (cl-destructuring-bind (signaled code) (cdr event)
+       (podman-runner--run-ended-event run signaled code)))))
 
 ;;;;; Chains
 
@@ -574,8 +594,8 @@ current step, from 1.  TOTAL is the number of steps.  TRIES is the number
 of the try of the current step.  LABEL names the chain in the messages.
 STATE is `:idle', `:running', `:done' or `:failed'.  RUNNER is a function
 that gets the chain, a step and a delay in seconds, and starts the step
-after the delay.  It calls `podman-runner-chain-handle' when the step
-ends."
+after the delay.  It calls `podman-runner-chain-handle' with `(:started)'
+when the step starts and with `(:exited STATUS)' when the step ends."
   steps (index 1) total (tries 1) label (state :idle) runner)
 
 (cl-defun podman-runner-chain (&key steps label runner)
@@ -586,14 +606,16 @@ the chain, a step and a delay in seconds, and starts the step."
   (cl-check-type label string)
   (dolist (step steps)
     (cl-check-type step podman-runner-step))
-  (podman-runner--make-chain :steps steps :total (length steps)
-                             :label label :runner runner))
+  (let ((total (length steps)))
+    (podman-runner--make-chain :steps steps :total total
+                               :label label :runner runner)))
 
 (defun podman-runner-chain-current-step (chain)
   "Return the current step of CHAIN."
   (cl-check-type chain podman-runner-chain)
-  (let ((steps (podman-runner-chain-steps chain))
-        (position (1- (podman-runner-chain-index chain))))
+  (let* ((steps (podman-runner-chain-steps chain))
+         (index (podman-runner-chain-index chain))
+         (position (1- index)))
     (nth position steps)))
 
 (defun podman-runner--chain-announce (chain)
@@ -606,12 +628,12 @@ The event is `(:step KIND HEADLINE COMMAND-LINE)'."
          (index (podman-runner-chain-index chain))
          (total (podman-runner-chain-total chain))
          (line (podman-runner-shell-command command))
-         (command-line (concat line "\n"))
+         (command-line (podman-runner--concat line "\n"))
          (short (podman-runner--headline command))
          (kind (if (> tries 1)
                    (podman-runner--format "retry %d/%d" tries retry)
                  (podman-runner--format "step %d/%d" index total))))
-    (podman-runner--notify chain (list :step kind short command-line))))
+    (podman-runner--notify chain :step kind short command-line)))
 
 (defun podman-runner--chain-run-step (chain delay)
   "Call the runner of CHAIN for its current step, after DELAY seconds."
@@ -623,7 +645,6 @@ The event is `(:step KIND HEADLINE COMMAND-LINE)'."
   "Start the first step of CHAIN."
   (cl-check-type chain podman-runner-chain)
   (setf (podman-runner-chain-state chain) :running)
-  (podman-runner--chain-announce chain)
   (podman-runner--chain-run-step chain 0))
 
 (defun podman-runner--chain-fail (chain)
@@ -635,8 +656,8 @@ The event is `(:step KIND HEADLINE COMMAND-LINE)'."
          (entry (podman-runner--make-entry :kind "steps failed"
                                            :headline headline)))
     (setf (podman-runner-chain-state chain) :failed)
-    (podman-runner--notify chain (list :entry entry))
-    (podman-runner--notify chain (list :failed label index total))))
+    (podman-runner--notify chain :entry entry)
+    (podman-runner--notify chain :failed label index total)))
 
 (defun podman-runner--chain-exited (chain status)
   "Move CHAIN on after its current step exited with STATUS.
@@ -652,14 +673,12 @@ Start the next step, retry the step or stop."
      ((and (eql status 0) (< index total))
       (setf (podman-runner-chain-index chain) (1+ index))
       (setf (podman-runner-chain-tries chain) 1)
-      (podman-runner--chain-announce chain)
       (podman-runner--chain-run-step chain 0))
      ((eql status 0)
       (setf (podman-runner-chain-state chain) :done)
-      (podman-runner--notify chain (list :done label)))
+      (podman-runner--notify chain :done label))
      ((and retry (< tries retry))
       (setf (podman-runner-chain-tries chain) (1+ tries))
-      (podman-runner--chain-announce chain)
       (podman-runner--chain-run-step chain retry-delay))
      (t
       (podman-runner--chain-fail chain)))))
@@ -667,13 +686,19 @@ Start the next step, retry the step or stop."
 ;; lisp/podman-runner/podman-runner-tests.el tests the chain.
 (defun podman-runner-chain-handle (chain event)
   "Give EVENT, a change of the current step of CHAIN, to CHAIN.
-EVENT is `(:exited STATUS)'.  CHAIN tells its subscribers `(:step KIND
-HEADLINE COMMAND-LINE)' when a step or a retry starts, `(:entry ENTRY)'
-and `(:failed LABEL INDEX TOTAL)' when it stops, and `(:done LABEL)' when
-all the steps passed."
+EVENT is `(:started)' or `(:exited STATUS)'.  CHAIN tells its
+subscribers `(:step KIND HEADLINE COMMAND-LINE)' when a step or a retry
+starts, `(:entry ENTRY)' and `(:failed LABEL INDEX TOTAL)' when it stops,
+and `(:done LABEL)' when all the steps passed."
   (cl-check-type chain podman-runner-chain)
   (cl-ecase (car event)
-    (:exited (podman-runner--chain-exited chain (nth 1 event)))))
+    ;; The runner tells the start, after the delay of a retry.  So the
+    ;; header of a retry shows when the retry starts, not when it is
+    ;; scheduled.
+    (:started (podman-runner--chain-announce chain))
+    (:exited
+     (cl-destructuring-bind (status) (cdr event)
+       (podman-runner--chain-exited chain status)))))
 
 ;;;; View
 
@@ -967,17 +992,24 @@ example the name of the stack."
          (process (plist-get record :process))
          (output (plist-get record :output)))
     (cl-case (car event)
-      (:entry (podman-runner--log workdir (nth 1 event)))
-      (:stderr (unless (eq output 'raw)
-                 (podman-runner--show process (nth 1 event))))
-      (:status-line (podman-runner--show process (nth 1 event))))))
+      (:entry
+       (cl-destructuring-bind (entry) (cdr event)
+         (podman-runner--log workdir entry)))
+      (:stderr
+       (cl-destructuring-bind (text) (cdr event)
+         (unless (eq output 'raw)
+           (podman-runner--show process text))))
+      (:status-line
+       (cl-destructuring-bind (line) (cdr event)
+         (podman-runner--show process line))))))
 
 ;; lisp/podman-runner/podman-runner-tests.el tests this filter.
 (defun podman-runner--stderr-filter (stderr-process string)
   "Give STRING, standard error of a command, to the run of STDERR-PROCESS.
 STDERR-PROCESS is the pipe process that receives the standard error."
-  (let ((run (process-get stderr-process 'podman-runner-run)))
-    (podman-runner-run-handle run (list :stderr string))))
+  (let ((run (process-get stderr-process 'podman-runner-run))
+        (event (list :stderr string)))
+    (podman-runner-run-handle run event)))
 
 (defun podman-runner--finish (process)
   "Give the end of PROCESS to its run.
@@ -993,7 +1025,8 @@ the run is complete."
     (when (process-live-p stderr-process)
       (accept-process-output stderr-process 0)
       (delete-process stderr-process))
-    (podman-runner-run-handle run (list :ended signaled code))))
+    (let ((event (list :ended signaled code)))
+      (podman-runner-run-handle run event))))
 
 (defun podman-runner--sentinel (process _event)
   "Sentinel of the commands: give the end of PROCESS to its run."
@@ -1126,16 +1159,20 @@ chunk, close the standard input."
 (defun podman-runner--on-step-run-event (run event)
   "Give the end of the run of a step, RUN, to its chain.
 EVENT is an event of RUN."
-  (when (eq (car event) :ended)
-    (let ((chain (gethash run podman-runner--step-chains))
-          (status (nth 1 event)))
-      (podman-runner-chain-handle chain (list :exited status)))))
+  (pcase event
+    (`(:ended ,status)
+     (let ((chain (gethash run podman-runner--step-chains))
+           (chain-event (list :exited status)))
+       (podman-runner-chain-handle chain chain-event)))))
 
 (defun podman-runner--start-step (chain step)
   "Start the process of STEP of CHAIN.
 Do nothing if the buffer of CHAIN is dead."
   (let ((buffer (gethash chain podman-runner--chain-buffers)))
     (when (buffer-live-p buffer)
+      ;; Before the process: the header goes before the process mark, so
+      ;; the output of the step comes after it.
+      (podman-runner-chain-handle chain '(:started))
       (let* ((command (podman-runner-step-command step))
              (stdin-file (podman-runner-step-stdin-file step))
              (coding (and stdin-file '(utf-8-unix . no-conversion)))
@@ -1170,7 +1207,9 @@ Do nothing if the buffer of CHAIN is dead."
                                                   :body command-line)))
            (podman-runner--log workdir entry)
            (podman-runner--insert-step-header buffer kind headline))))
-      (:entry (podman-runner--log workdir (nth 1 event)))
+      (:entry
+       (cl-destructuring-bind (entry) (cdr event)
+         (podman-runner--log workdir entry)))
       ((:done :failed) (podman-runner--report-chain-end buffer event)))))
 
 (cl-defun podman-runner-run-steps (steps &key buffer label)
@@ -1185,7 +1224,8 @@ the chain in the end message, for example \"Restore\".  Return the
     (cl-check-type step podman-runner-step)
     (let ((command (podman-runner-step-command step)))
       (podman-runner--require-program command)))
-  (let* ((first-command (podman-runner-step-command (car steps)))
+  (let* ((first-step (car steps))
+         (first-command (podman-runner-step-command first-step))
          (workdir (podman-runner-command-workdir first-command))
          (output (podman-runner--prepare-buffer buffer workdir))
          (chain (podman-runner-chain :steps steps :label label
