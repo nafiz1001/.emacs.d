@@ -302,6 +302,16 @@
     (transient-append-suffix 'magit-diff "t"
       '("x" "External tool" difftool-magit-dwim))))
 
+;; Cell-level diff of two Excel workbooks.  Needs `uv' on PATH.
+(use-package xlsx-diff
+  :ensure nil
+  :load-path "lisp/xlsx-diff"
+  :commands (xlsx-diff-files xlsx-diff-file-revisions xlsx-diff-magit-dwim)
+  :init
+  (with-eval-after-load 'magit-diff
+    (transient-append-suffix 'magit-diff "t"
+      '("X" "Excel diff" xlsx-diff-magit-dwim))))
+
 ;; Project commands (C-x p).
 ;; magit-project-status is autoloaded, so this does not wait for Magit to load.
 (use-package project
