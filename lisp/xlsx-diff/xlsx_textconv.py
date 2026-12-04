@@ -12,6 +12,7 @@ from typing import Iterable, Iterator, Optional
 
 from openpyxl import load_workbook
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.worksheet.worksheet import Worksheet
 
 _HEADER_SCAN_ROWS = 20
@@ -33,6 +34,28 @@ def _format_name(name: DefinedName) -> str:
     if name.comment:
         text += f" comment={name.comment!r}"
     return text
+
+
+# Tests: lisp/xlsx-diff/test_xlsx_textconv.py.
+def _format_value(value: object) -> str:
+    """Format a cell value so that the same content always gives the same text.
+
+    Args:
+        value: The value of a cell, as openpyxl loads it without `data_only`.
+
+    Returns:
+        ISO text for a date or time, the fields of an array or data table formula,
+        and `repr()` for any other value.
+    """
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    # These classes have no __repr__, so repr() shows a memory address that changes on each load.
+    if isinstance(value, ArrayFormula):
+        return f"ArrayFormula(ref={value.ref!r}, text={value.text!r})"
+    if isinstance(value, DataTableFormula):
+        fields = ", ".join(f"{key}={text!r}" for key, text in value if key != "t")
+        return f"DataTableFormula({fields})"
+    return repr(value)
 
 
 def _sorted_names(names: Iterable[DefinedName]) -> list[DefinedName]:
@@ -88,7 +111,7 @@ def dump_workbook(path: str, by_column: bool = False) -> Iterator[str]:
         for cells in cell_groups:
             for cell in cells:
                 if cell.value is not None:
-                    value = cell.value.isoformat() if isinstance(cell.value, (date, time)) else repr(cell.value)
+                    value = _format_value(cell.value)
                     header = headers.get(cell.column_letter) if header_row is not None and cell.row > header_row else None
                     label = f" [{header}]" if header else ""
                     yield f"{ws.title}!{cell.coordinate}{label}: {value}"

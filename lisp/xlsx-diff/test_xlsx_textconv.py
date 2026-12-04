@@ -4,6 +4,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 import pytest
 
@@ -112,3 +113,31 @@ def test_by_column_no_header_row(tmp_path):
     path = tmp_path / "small.xlsx"
     wb.save(path)
     assert not any("[" in l for l in dump_workbook(str(path), by_column=True) if l.startswith("Data!"))
+
+
+def _make_formula_workbook(path: Path, array_text: str = "=A1:A3*B1:B3") -> str:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Data"
+    ws["C1"] = ArrayFormula("C1:C3", array_text)
+    ws["E2"] = DataTableFormula("E2:E4", dt2D=False, r1="A1")
+    wb.save(path)
+    return str(path)
+
+
+def test_formula_objects_are_stable(tmp_path):
+    path = _make_formula_workbook(tmp_path / "formula.xlsx")
+    first = list(dump_workbook(path))
+    second = list(dump_workbook(path))
+    assert first == second
+    assert "Data!C1: ArrayFormula(ref='C1:C3', text='=A1:A3*B1:B3')" in first
+    assert "Data!E2: DataTableFormula(ref='E2:E4', r1='A1')" in first
+    assert not any(" at 0x" in line for line in first)
+
+
+def test_array_formula_change(tmp_path):
+    old = list(dump_workbook(_make_formula_workbook(tmp_path / "old.xlsx")))
+    new = list(dump_workbook(_make_formula_workbook(tmp_path / "new.xlsx", array_text="=A1:A3+B1:B3")))
+    assert [l for l in old if l not in new] == ["Data!C1: ArrayFormula(ref='C1:C3', text='=A1:A3*B1:B3')"]
+    assert [l for l in new if l not in old] == ["Data!C1: ArrayFormula(ref='C1:C3', text='=A1:A3+B1:B3')"]
