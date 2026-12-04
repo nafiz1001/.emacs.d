@@ -319,6 +319,65 @@
       (xlsx-diff--insert-report report "a" "b")
       (should (string-suffix-p "No changes.\n" (buffer-string))))))
 
+;;;; Controller
+
+(ert-deftest xlsx-diff-test-magit-endpoints ()
+  (cl-letf (((symbol-function 'magit-rev-verify) #'identity)
+            ((symbol-function 'magit-split-range)
+             (lambda (range)
+               (and (equal range "main...topic") (cons "base" "topic")))))
+    (should (equal '(:index . nil) (xlsx-diff--magit-endpoints 'unstaged)))
+    (should (equal '("HEAD" . :index) (xlsx-diff--magit-endpoints 'staged)))
+    (should (equal '("abc^" . "abc")
+                   (xlsx-diff--magit-endpoints '(commit . "abc"))))
+    (should (equal '("stash@{0}^1" . "stash@{0}")
+                   (xlsx-diff--magit-endpoints '(stash . "stash@{0}"))))
+    (should (equal '("base" . "topic")
+                   (xlsx-diff--magit-endpoints "main...topic")))
+    (should (equal '("v1" . nil) (xlsx-diff--magit-endpoints "v1")))
+    (should-not (xlsx-diff--magit-endpoints nil))
+    (should-error (xlsx-diff--magit-endpoints 'unmerged) :type 'user-error)))
+
+(ert-deftest xlsx-diff-test-magit-endpoints-root-commit ()
+  (cl-letf (((symbol-function 'magit-rev-verify) #'ignore))
+    (should-error (xlsx-diff--magit-endpoints '(commit . "root"))
+                  :type 'user-error)))
+
+(ert-deftest xlsx-diff-test-side-labels ()
+  (let ((index-side (xlsx-diff-side-create :root "/r/" :rev :index
+                                           :file "a/book.xlsx"))
+        (rev-side (xlsx-diff-side-create :root "/r/" :rev "HEAD"
+                                         :file "a/book.xlsx"))
+        (tree-side (xlsx-diff-side-create :file "/r/a/book.xlsx")))
+    (should (equal "index:a/book.xlsx" (xlsx-diff--side-label index-side)))
+    (should (equal "book.xlsx@index" (xlsx-diff--side-short-label index-side)))
+    (should (equal "book.xlsx@HEAD" (xlsx-diff--side-short-label rev-side)))
+    (should (equal "/r/a/book.xlsx" (xlsx-diff--side-label tree-side)))))
+
+(ert-deftest xlsx-diff-test-write-blob-reads-index ()
+  (skip-unless (executable-find "git"))
+  (let ((root (file-name-as-directory (make-temp-file "xlsx-diff-git" t))))
+    (unwind-protect
+        (let ((default-directory root)
+              (dest (expand-file-name "out/book.xlsx" root)))
+          (call-process "git" nil nil nil "init" "-q")
+          (with-temp-file "book.xlsx" (insert "committed"))
+          (call-process "git" nil nil nil "add" "book.xlsx")
+          (call-process "git" nil nil nil "-c" "user.name=t" "-c" "user.email=t@t"
+                        "commit" "-qm" "init")
+          (with-temp-file "book.xlsx" (insert "staged"))
+          (call-process "git" nil nil nil "add" "book.xlsx")
+          (with-temp-file "book.xlsx" (insert "worktree"))
+          (xlsx-diff--write-blob root :index "book.xlsx" dest)
+          (should (equal "staged" (with-temp-buffer
+                                    (insert-file-contents dest)
+                                    (buffer-string))))
+          (xlsx-diff--write-blob root "HEAD" "book.xlsx" dest)
+          (should (equal "committed" (with-temp-buffer
+                                       (insert-file-contents dest)
+                                       (buffer-string)))))
+      (delete-directory root t))))
+
 (provide 'xlsx-diff-tests)
 
 ;;; xlsx-diff-tests.el ends here

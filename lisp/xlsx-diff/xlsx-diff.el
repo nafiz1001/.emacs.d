@@ -112,7 +112,9 @@ Both LF and CRLF end a line."
 \"A\" is 1, \"Z\" is 26 and \"AA\" is 27."
   (let ((number 0))
     (dolist (char (append letters nil))
-      (setq number (+ (* number 26) (- char ?A -1))))
+      (let ((shifted (* number 26))
+            (digit (- char ?A -1)))
+        (setq number (+ shifted digit))))
     number))
 
 (defun xlsx-diff-split-coordinate (coordinate)
@@ -550,17 +552,18 @@ three text cells in the first 20 rows."
   :type 'boolean)
 
 (defconst xlsx-diff--script
-  (expand-file-name "xlsx_textconv.py"
-                    (file-name-directory (or load-file-name
-                                             buffer-file-name
-                                             default-directory)))
+  (let ((package-directory (file-name-directory (or load-file-name
+                                                     buffer-file-name
+                                                     default-directory))))
+    (expand-file-name "xlsx_textconv.py" package-directory))
   "File name of the Python tool that dumps a workbook as text.")
 
 (cl-defstruct (xlsx-diff-side (:constructor xlsx-diff-side-create))
   "One workbook to compare.
 If REV is nil, FILE is the absolute name of a file to read as it is.
 Otherwise FILE is the name of a file relative to ROOT, the top directory
-of a Git repository, and REV is the revision to read it from."
+of a Git repository, and REV is the revision string to read it from, or
+`:index' for the Git index."
   root rev file)
 
 ;;;;; Read the workbooks
@@ -573,11 +576,14 @@ of a Git repository, and REV is the revision to read it from."
 ;; Copy of the logic of `difftool--write-blob' in lisp/difftool/difftool.el.
 (defun xlsx-diff--write-blob (root rev file dest)
   "Write FILE of REV in the Git repository ROOT to the file DEST.
-Signal a `user-error' if Git fails."
+REV is a revision string or `:index'.  Signal a `user-error' if Git
+fails."
   (let* ((default-directory root)
          (coding-system-for-read 'binary)
          (coding-system-for-write 'binary)
-         (spec (concat rev ":" file))
+         ;; Git reads `:FILE' from the index.
+         (rev-spec (if (eq rev :index) "" rev))
+         (spec (concat rev-spec ":" file))
          (dest-dir (file-name-directory dest)))
     (make-directory dest-dir t)
     (with-temp-buffer
@@ -659,18 +665,24 @@ Remove the temporary files before it returns."
 (defvar-local xlsx-diff--request nil
   "The (OLD-SIDE . NEW-SIDE) that the buffer shows, for `xlsx-diff-refresh'.")
 
+(defun xlsx-diff--rev-label (rev)
+  "Return the name of the revision REV, a string or `:index'."
+  (if (eq rev :index) "index" rev))
+
 (defun xlsx-diff--side-label (side)
   "Return the long name of SIDE."
-  (let ((rev (xlsx-diff-side-rev side))
-        (file (xlsx-diff-side-file side)))
-    (if rev (format "%s:%s" rev file) file)))
+  (let* ((rev (xlsx-diff-side-rev side))
+         (file (xlsx-diff-side-file side))
+         (rev-label (and rev (xlsx-diff--rev-label rev))))
+    (if rev (format "%s:%s" rev-label file) file)))
 
 (defun xlsx-diff--side-short-label (side)
   "Return the short name of SIDE, for a buffer name."
   (let* ((rev (xlsx-diff-side-rev side))
          (file (xlsx-diff-side-file side))
-         (basename (file-name-nondirectory file)))
-    (if rev (format "%s@%s" basename rev) basename)))
+         (basename (file-name-nondirectory file))
+         (rev-label (and rev (xlsx-diff--rev-label rev))))
+    (if rev (format "%s@%s" basename rev-label) basename)))
 
 (defun xlsx-diff--buffer-name (old-side new-side)
   "Return the buffer name for a comparison of OLD-SIDE with NEW-SIDE."
@@ -800,8 +812,9 @@ Signal a `user-error' if there is none."
 
 (defun xlsx-diff--revision-side (root relative rev)
   "Return the side for the file RELATIVE to ROOT at REV.
-If REV is nil or empty, return the side for the file in the working tree."
-  (if (or (null rev) (string-empty-p rev))
+REV is a revision string or `:index'.  If REV is nil or empty, return the
+side for the file in the working tree."
+  (if (or (null rev) (equal rev ""))
       (let ((absolute (expand-file-name relative root)))
         (xlsx-diff-side-create :file absolute))
     (xlsx-diff-side-create :root root :rev rev :file relative)))
@@ -809,7 +822,8 @@ If REV is nil or empty, return the side for the file in the working tree."
 ;;;###autoload
 (defun xlsx-diff-file-revisions (file rev-a rev-b)
   "Show the changes of the workbook FILE between the revisions REV-A and REV-B.
-An empty or nil revision means the file in the working tree."
+An empty or nil revision means the file in the working tree, and `:index'
+means the file in the Git index."
   (interactive (xlsx-diff--read-revisions))
   (let* ((absolute (expand-file-name file))
          (root (xlsx-diff--repository-root absolute))
@@ -820,75 +834,58 @@ An empty or nil revision means the file in the working tree."
 
 ;;;;; Magit
 
-(declare-function magit-file-at-point "magit-git")
+(declare-function magit-current-file "magit-files")
 (declare-function magit-toplevel "magit-git")
-(declare-function magit-commit-at-point "magit-git")
-(defvar magit-buffer-range)
-(defvar magit-buffer-revision)
+(declare-function magit-rev-verify "magit-git")
+(declare-function magit-split-range "magit-git")
+(declare-function magit-diff--dwim "magit-diff")
+(declare-function magit-diff-read-range-or-commit "magit-diff")
 
-(defun xlsx-diff--merge-base (root rev-a rev-b)
-  "Return the merge base of REV-A and REV-B in the Git repository ROOT."
-  (let ((default-directory root))
-    (with-temp-buffer
-      (let ((status (call-process "git" nil t nil "merge-base" rev-a rev-b))
-            (output (buffer-string)))
-        (unless (eq status 0)
-          (user-error "Git cannot find a merge base: %s" (string-trim output)))
-        (string-trim output)))))
-
-(defun xlsx-diff--range-revisions (root range)
-  "Return the (OLD . NEW) revisions of the Git RANGE in the repository ROOT.
-RANGE is `A..B' or `A...B'.  A missing end means HEAD.  A RANGE with no
-dots is one revision, which is compared with the working tree."
-  (let* ((three-dots (string-search "..." range))
-         (separator (if three-dots "..." ".."))
-         (parts (xlsx-diff--split-at range separator)))
-    (if (null parts)
-        (cons range nil)
-      (let* ((before (car parts))
-             (after (cdr parts))
-             (rev-a (if (string-empty-p before) "HEAD" before))
-             (rev-b (if (string-empty-p after) "HEAD" after)))
-        (if three-dots
-            (let ((base (xlsx-diff--merge-base root rev-a rev-b)))
-              (cons base rev-b))
-          (cons rev-a rev-b))))))
-
-(defun xlsx-diff--commit-revisions (commit)
-  "Return the (OLD . NEW) revisions that show what COMMIT changed."
-  (let ((parent (concat commit "^")))
-    (cons parent commit)))
-
-(defun xlsx-diff--magit-revisions (root)
-  "Return the (OLD . NEW) revisions that the current Magit buffer shows.
-ROOT is the top directory of the repository.  In a diff of a range, use
-the range.  In a revision buffer or at a commit in a log, use the commit
-and its first parent.  Elsewhere compare HEAD with the working tree,
-where NEW is nil."
-  (let ((range (and (boundp 'magit-buffer-range) magit-buffer-range))
-        (revision (and (boundp 'magit-buffer-revision) magit-buffer-revision))
-        (commit (magit-commit-at-point)))
-    (cond
-     ((stringp range) (xlsx-diff--range-revisions root range))
-     ((stringp revision) (xlsx-diff--commit-revisions revision))
-     (commit (xlsx-diff--commit-revisions commit))
-     (t (cons "HEAD" nil)))))
+;; Copy of the logic of `difftool--magit-endpoints' in lisp/difftool/difftool.el.
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--magit-endpoints (range)
+  "Return (OLD . NEW) for the Magit diff RANGE, or nil if unknown.
+RANGE is a value of `magit-diff--dwim'.  A revision is a string, `:index'
+or nil for the working tree."
+  (pcase range
+    ('unstaged (cons :index nil))
+    ('staged (cons "HEAD" :index))
+    ('unmerged (user-error "Merge conflicts are not supported"))
+    (`(commit . ,commit)
+     (let ((parent (concat commit "^")))
+       (unless (magit-rev-verify parent)
+         (user-error "Commit %s has no parent" commit))
+       (cons parent commit)))
+    (`(stash . ,stash)
+     (let ((parent (concat stash "^1")))
+       (cons parent stash)))
+    ;; `magit-split-range' turns A...B into (MERGE-BASE . B).
+    ((pred stringp)
+     (or (magit-split-range range)
+         (cons range nil)))))
 
 ;;;###autoload
 (defun xlsx-diff-magit-dwim ()
   "Show the changes of the workbook at point in a Magit buffer.
-The file comes from the diff or log at point.  See
-`xlsx-diff--magit-revisions' for the revisions."
+The revisions come from the diff, commit, stash or range at point, as in
+`magit-ediff-dwim'.  A staged diff compares HEAD with the index, and an
+unstaged diff compares the index with the working tree.  If Magit finds no
+revisions, read a range or commit."
   (interactive)
-  (unless (fboundp 'magit-file-at-point)
-    (user-error "Magit is not loaded"))
-  (let* ((relative (magit-file-at-point nil t))
-         (root (magit-toplevel))
-         (absolute (expand-file-name relative root))
-         (revisions (xlsx-diff--magit-revisions root)))
-    (unless (string-match-p "\\.xls[xm]\\'" absolute)
+  (require 'magit)
+  (let ((relative (magit-current-file)))
+    (unless relative
+      (user-error "No file at point"))
+    (unless (string-match-p "\\.xls[xm]\\'" relative)
       (user-error "%s is not an Excel workbook" relative))
-    (xlsx-diff-file-revisions absolute (car revisions) (cdr revisions))))
+    (let* ((range (magit-diff--dwim))
+           (endpoints (or (xlsx-diff--magit-endpoints range)
+                          (let ((input (magit-diff-read-range-or-commit
+                                        "Compare range or commit")))
+                            (xlsx-diff--magit-endpoints input))))
+           (root (magit-toplevel))
+           (absolute (expand-file-name relative root)))
+      (xlsx-diff-file-revisions absolute (car endpoints) (cdr endpoints)))))
 
 (provide 'xlsx-diff)
 
