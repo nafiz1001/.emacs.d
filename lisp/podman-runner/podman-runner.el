@@ -7,17 +7,27 @@
 ;;; Commentary:
 
 ;; The engine that runs podman and podman-compose commands for a project
-;; directory.  It has two kinds of object and plain functions on them:
+;; directory.  The file has three sections, as the rule "Library design
+;; (MVC)" of AGENTS.md says:
 ;;
-;; - A stack (`podman-runner-stack') holds the working directory, the
-;;   compose files and the compose project name.  The caller makes it one
-;;   time.
-;; - A command (`podman-runner-command') holds the arguments of one
-;;   command and the directory where it runs.  Its type gives the
-;;   program: `podman-runner-podman-command' or
-;;   `podman-runner-compose-command', which also holds the compose files.
-;;   A command becomes a list of words only when it runs.  No shell reads
-;;   the words.
+;; - ";;;; Model": portable data and rules.  A stack
+;;   (`podman-runner-stack') holds the working directory, the compose
+;;   files and the compose project name.  A command
+;;   (`podman-runner-command') holds the arguments of one command and the
+;;   directory where it runs.  Its type gives the program:
+;;   `podman-runner-podman-command' or `podman-runner-compose-command',
+;;   which also holds the compose files.  A command becomes a list of
+;;   words only when it runs.  No shell reads the words.  The Model also
+;;   has the builders and the parsers of the lookups, the log entries
+;;   (`podman-runner-entry'), the result of a lookup
+;;   (`podman-runner-result'), the steps of a chain (`podman-runner-step'),
+;;   and two state machines that tell their subscribers about changes:
+;;   a run (`podman-runner-run', one started process) and a chain
+;;   (`podman-runner-chain', steps one after the other).
+;; - ";;;; View": the events buffer and the other text that the user sees.
+;; - ";;;; Controller": the functions that call Emacs: the programs,
+;;   the processes, the sentinels, the timers and the subscribers that
+;;   connect the Model to the View.
 ;;
 ;; Example:
 ;;
@@ -32,20 +42,30 @@
 ;;
 ;; - Builders take a stack and return a command, and run nothing:
 ;;   `podman-runner-compose', `podman-runner-podman' and
-;;   `podman-runner-exec'.
+;;   `podman-runner-exec'.  Other builders and parsers give the lookups
+;;   their commands and read their output, for example
+;;   `podman-runner-containers-command' and `podman-runner-parse-names'.
 ;; - Lookups and actions of a stack: `podman-runner-ensure-service',
 ;;   `podman-runner-service-container', `podman-runner-project-containers',
 ;;   `podman-runner-events-buffer' and `podman-runner-log'.
 ;; - Runners take a command: `podman-runner-run-sync' (a lookup that
-;;   waits), `podman-runner-run-comint' (a `comint-mode' buffer, with a pty
-;;   by default), `podman-runner-run-process' (a command with its own
-;;   sentinel; call `podman-runner-finish' first in the sentinel) and
-;;   `podman-runner-dry-run' (logs a command and starts nothing).
+;;   waits; it returns a `podman-runner-result'),
+;;   `podman-runner-run-comint' (a `comint-mode' buffer, with a pty by
+;;   default), `podman-runner-run-process' (a command in a buffer of the
+;;   caller) and `podman-runner-dry-run' (logs a command and starts
+;;   nothing).  The last two return a `podman-runner-run' (or nothing).
+;;   `podman-runner-subscribe' adds a function that gets the object and an
+;;   event.  A run tells `(:ended STATUS)' last, when its process ended and
+;;   `podman-runner-run-stderr' is complete.  STATUS is the exit status,
+;;   or nil if a signal ended the process.  `podman-runner-run-process-of'
+;;   gives the Emacs process of a run.
 ;; - A chain of commands, one after the other: `podman-runner-run-steps'.
-;;   Each step is a plist with :command, and maybe :stdin-file, :retry and
-;;   :retry-delay.  :stdin-file is a file that goes to the standard input
-;;   of the step.  :retry is the maximum number of tries of the step, and
-;;   :retry-delay is the number of seconds between two tries.
+;;   Each step is a `podman-runner-step' made with
+;;   `(podman-runner-step :command C :stdin-file F :retry N :retry-delay S)'.
+;;   :stdin-file is a file that goes to the standard input of the step.
+;;   :retry is the maximum number of tries of the step, and :retry-delay is
+;;   the number of seconds between two tries.  The function returns the
+;;   `podman-runner-chain'.
 ;; - Text of a command: `podman-runner-shell-command' and
 ;;   `podman-runner-subcommand'.
 ;; - A shell in a container through TRAMP: `podman-runner-tramp-shell'.
@@ -67,7 +87,9 @@
 ;; (for example an unknown service), and, for commands with no pty,
 ;; the errors of the container command.  With a pty, the container
 ;; command writes standard output and standard error to the same
-;; terminal.  So its errors stay in the command buffer only.
+;; terminal.  So its errors stay in the command buffer only.  If a caller
+;; asks for the output `raw', the buffer gets only the standard output,
+;; and the caller reads the standard error in `podman-runner-run-stderr'.
 
 ;;; Code:
 
@@ -77,7 +99,73 @@
 (require 'comint)
 (require 'shell)
 
-;;;; Types
+;;;; Model
+
+;;;;; Host functions
+
+;; Host function: Emacs-only.
+(defun podman-runner--expand-file (file directory)
+  "Return the absolute name of FILE, relative to DIRECTORY."
+  (expand-file-name file directory))
+
+;; Host function: Emacs-only.
+(defun podman-runner--as-directory (directory)
+  "Return the absolute name of DIRECTORY, with a slash at the end."
+  (let ((expanded (expand-file-name directory)))
+    (file-name-as-directory expanded)))
+
+;; Host function: Emacs-only.
+(defun podman-runner--shell-quote (word)
+  "Return WORD quoted for a shell."
+  (shell-quote-argument word))
+
+;; Host function: Emacs-only.
+(defun podman-runner--join (words separator)
+  "Return the strings WORDS, with SEPARATOR between them, as one string."
+  (mapconcat #'identity words separator))
+
+;; Host function: Emacs-only.
+(defun podman-runner--lines (text)
+  "Return the non-empty lines of TEXT."
+  (split-string text "\n" t))
+
+;; Host function: Emacs-only.
+(defun podman-runner--trim (text)
+  "Return TEXT without the white space at its ends."
+  (string-trim text))
+
+;; Host function: Emacs-only.
+(defun podman-runner--format (control &rest arguments)
+  "Return the string that CONTROL makes from ARGUMENTS, as `format' does."
+  (apply #'format control arguments))
+
+;;;;; Observable objects
+
+(cl-defstruct (podman-runner-observable
+               (:constructor nil)
+               (:copier nil))
+  "An object that tells its subscribers about its changes.
+SUBSCRIBERS is the list of the functions that get the object and an
+event, in the order of their subscription."
+  subscribers)
+
+(cl-defgeneric podman-runner-subscribe (object function)
+  "Add FUNCTION to the subscribers of OBJECT.
+After a change, OBJECT calls FUNCTION with OBJECT and an event.  An event
+is a list whose first element is a keyword.")
+
+(cl-defmethod podman-runner-subscribe ((object podman-runner-observable)
+                                       function)
+  (let* ((subscribers (podman-runner-observable-subscribers object))
+         (added (append subscribers (list function))))
+    (setf (podman-runner-observable-subscribers object) added)))
+
+(defun podman-runner--notify (object event)
+  "Call each subscriber of OBJECT with OBJECT and EVENT."
+  (dolist (subscriber (podman-runner-observable-subscribers object))
+    (funcall subscriber object event)))
+
+;;;;; Stacks and commands
 
 (cl-defstruct (podman-runner-stack
                (:constructor podman-runner--make-stack)
@@ -120,27 +208,43 @@ them.  A relative file is relative to WORKDIR.  PROJECT is the name of
 the compose project."
   (cl-check-type workdir string)
   (cl-check-type files list)
-  (let* ((expanded (expand-file-name workdir))
-         (directory (file-name-as-directory expanded))
-         (absolute (mapcar (lambda (file) (expand-file-name file directory))
-                           files)))
+  (let* ((directory (podman-runner--as-directory workdir))
+         (absolute (cl-loop for file in files
+                            collect (podman-runner--expand-file
+                                     file directory))))
     (podman-runner--make-stack :workdir directory :files absolute
                                :project project)))
 
-;;;; Command text
+;;;;; Command text
 
 ;; The examples below use this command, built from a stack with the
 ;; compose file /app/a.yaml:
 ;;
 ;;   (podman-runner-exec stack :service "db" :command '("sh" "-c" "ls -l"))
 
-;; lisp/podman-runner/podman-runner-tests.el tests the functions of this
-;; section.  Its process tests stub `podman-runner--program'.
-(defun podman-runner--program (cmd)
-  "Return the program of CMD: \"podman\" or \"podman-compose\"."
-  (cl-etypecase cmd
-    (podman-runner-compose-command "podman-compose")
-    (podman-runner-podman-command "podman")))
+(cl-defgeneric podman-runner-command-program (cmd)
+  "Return the program of CMD, for example \"podman\".")
+
+(cl-defmethod podman-runner-command-program
+  ((_cmd podman-runner-compose-command))
+  "podman-compose")
+
+(cl-defmethod podman-runner-command-program
+  ((_cmd podman-runner-podman-command))
+  "podman")
+
+(cl-defgeneric podman-runner-command-file-args (cmd)
+  "Return the \"-f FILE\" words of CMD, or nil if its type has no files.")
+
+(cl-defmethod podman-runner-command-file-args
+  ((cmd podman-runner-compose-command))
+  (let ((files (podman-runner-compose-command-files cmd)))
+    (cl-loop for file in files
+             append (list "-f" file))))
+
+(cl-defmethod podman-runner-command-file-args
+  ((_cmd podman-runner-podman-command))
+  nil)
 
 (defun podman-runner-command-words (cmd)
   "Return the list of words of CMD: the program, \"-f FILE\" pairs, args.
@@ -149,14 +253,15 @@ Only a compose command has \"-f FILE\" pairs.  `make-process',
 
   (\"podman-compose\" \"-f\" \"/app/a.yaml\" \"exec\" \"db\" \"sh\" \"-c\" \"ls -l\")"
   (cl-check-type cmd podman-runner-command)
-  (let* ((program (podman-runner--program cmd))
-         (files (cl-etypecase cmd
-                  (podman-runner-compose-command
-                   (podman-runner-compose-command-files cmd))
-                  (podman-runner-podman-command nil)))
-         (file-args (mapcan (lambda (file) (list "-f" file)) files))
+  (let* ((program (podman-runner-command-program cmd))
+         (file-args (podman-runner-command-file-args cmd))
          (args (podman-runner-command-args cmd)))
     (append (list program) file-args args)))
+
+(defun podman-runner--quote-words (words)
+  "Return WORDS quoted for a shell and joined with spaces."
+  (let ((quoted (mapcar #'podman-runner--shell-quote words)))
+    (podman-runner--join quoted " ")))
 
 (defun podman-runner-shell-command (cmd)
   "Return the full command line of CMD, quoted for a shell.
@@ -164,7 +269,7 @@ You can paste it into a terminal.  Example:
 
   \"podman-compose -f /app/a.yaml exec db sh -c ls\\\\ -l\""
   (let ((words (podman-runner-command-words cmd)))
-    (mapconcat #'shell-quote-argument words " ")))
+    (podman-runner--quote-words words)))
 
 (defun podman-runner--headline (cmd)
   "Return the command line of CMD without the compose files, quoted.
@@ -172,28 +277,28 @@ The log entries and the step headers name a command with it, because
 the compose files are the same in each command.  Example:
 
   \"podman-compose exec db sh -c ls\\\\ -l\""
-  (let* ((program (podman-runner--program cmd))
+  (let* ((program (podman-runner-command-program cmd))
          (args (podman-runner-command-args cmd))
          (words (cons program args)))
-    (mapconcat #'shell-quote-argument words " ")))
+    (podman-runner--quote-words words)))
+
+(defun podman-runner--option-p (word)
+  "Return non-nil if the command line word WORD is an option."
+  (and (> (length word) 0)
+       (eql (aref word 0) ?-)))
 
 (defun podman-runner-subcommand (cmd)
   "Return the subcommand name of CMD, for example \"up\" or \"volume rm\".
 It is the first two arguments before an option.  Example: \"exec db\"."
   (cl-check-type cmd podman-runner-command)
   (let* ((args (podman-runner-command-args cmd))
-         (names (seq-take-while (lambda (word) (not (string-prefix-p "-" word)))
-                                args))
-         (first-names (seq-take names 2)))
-    (string-join first-names " ")))
+         (names (cl-loop for word in args
+                         repeat 2
+                         until (podman-runner--option-p word)
+                         collect word)))
+    (podman-runner--join names " ")))
 
-(defun podman-runner--require-program (cmd)
-  "Signal a `user-error' if the program of CMD is not installed."
-  (let ((program (podman-runner--program cmd)))
-    (unless (executable-find program)
-      (user-error "%s is not installed" program))))
-
-;;;; Builders
+;;;;; Builders
 
 (defun podman-runner-compose (stack &rest args)
   "Return the command \"podman-compose -f FILE... ARGS\" of STACK."
@@ -224,7 +329,353 @@ CONTAINER-WORKDIR is non-nil, it is the directory in the container."
                        (list service) command)))
     (apply #'podman-runner-compose stack args)))
 
-;;;; Events buffer
+;;;;; Commands and parsers of the lookups
+
+(defun podman-runner--project-label (project)
+  "Return the podman label filter of the compose PROJECT."
+  (cl-check-type project string)
+  (concat "label=io.podman.compose.project=" project))
+
+(cl-defun podman-runner-containers-command (stack &key all)
+  "Return the command that lists the names of the containers of STACK.
+It lists the running containers.  If ALL is non-nil, it also lists the
+stopped containers."
+  (cl-check-type stack podman-runner-stack)
+  (let* ((project (podman-runner-stack-project stack))
+         (label (podman-runner--project-label project))
+         (subcommand (if all (list "ps" "-a") (list "ps")))
+         (options (list "--format" "{{.Names}}" "--filter" label))
+         (args (append subcommand options)))
+    (apply #'podman-runner-podman stack args)))
+
+(defun podman-runner-service-container-command (stack service)
+  "Return the command that lists the running containers of SERVICE of STACK."
+  (cl-check-type stack podman-runner-stack)
+  (cl-check-type service string)
+  (let* ((project (podman-runner-stack-project stack))
+         (project-label (podman-runner--project-label project))
+         (service-label (concat "label=com.docker.compose.service=" service)))
+    (podman-runner-podman stack "ps" "--format" "{{.Names}}"
+                          "--filter" project-label
+                          "--filter" service-label)))
+
+(defun podman-runner-state-command (stack)
+  "Return the command that lists the state and the labels of the containers.
+podman-compose ps has no --filter option.  It lists the containers of
+the project, also the stopped ones.  The labels are one comma-separated
+string."
+  (cl-check-type stack podman-runner-stack)
+  (podman-runner-compose stack "ps" "--format" "{{.State}},{{.Labels}},"))
+
+(defun podman-runner-up-command (stack)
+  "Return the command that starts the services of STACK.
+Without --no-recreate, up recreates the containers whose configuration
+changed.  The command has no service name: in podman-compose 1.5.0, \"up
+SERVICE\" builds only the image of SERVICE, not the images of its
+dependencies.  A bare \"up\" builds each missing image of the services
+with no inactive profile."
+  (cl-check-type stack podman-runner-stack)
+  (podman-runner-compose stack "up" "-d" "--no-recreate"))
+
+(defun podman-runner-parse-names (output)
+  "Return the names in OUTPUT, one for each non-empty line."
+  (podman-runner--lines output))
+
+(defun podman-runner--comma-fields (line)
+  "Return the fields of LINE, split at each comma.  Keep the empty fields."
+  (cl-loop with start = 0
+           for comma = (cl-position ?, line :start start)
+           collect (cl-subseq line start comma)
+           while comma
+           do (setq start (1+ comma))))
+
+(defun podman-runner-service-running-p (ps-output service)
+  "Return non-nil if PS-OUTPUT shows a running container of SERVICE.
+PS-OUTPUT is the output of `podman-runner-state-command'.  Each line is
+\"STATE,LABEL,LABEL,\".  A label is the field before a comma, so the
+text after the last comma is not a label."
+  (let ((wanted (concat "com.docker.compose.service=" service)))
+    (cl-loop for line in (podman-runner--lines ps-output)
+             for fields = (podman-runner--comma-fields line)
+             for labels = (butlast (cdr fields))
+             thereis (and (equal (car fields) "running")
+                          (member wanted labels)
+                          t))))
+
+(defun podman-runner--tramp-directory (container directory)
+  "Return the TRAMP name of DIRECTORY in the podman CONTAINER."
+  (concat "/podman:" container ":" directory))
+
+;;;;; Results and steps
+
+(cl-defstruct (podman-runner-result
+               (:constructor podman-runner--make-result)
+               (:copier nil))
+  "The result of a command that waited: STATUS (exit status), OUTPUT and
+STDERR (strings)."
+  status output stderr)
+
+(defun podman-runner-result-ok-p (result)
+  "Return non-nil if the exit status of RESULT is 0."
+  (cl-check-type result podman-runner-result)
+  (eql (podman-runner-result-status result) 0))
+
+(cl-defstruct (podman-runner-step
+               (:constructor podman-runner--make-step)
+               (:copier nil))
+  "A step of a chain.
+COMMAND is a `podman-runner-command'.  STDIN-FILE is a file for the
+standard input.  RETRY is the maximum number of tries.  RETRY-DELAY is
+the number of seconds between two tries."
+  command stdin-file retry retry-delay)
+
+(cl-defun podman-runner-step (&key command stdin-file retry retry-delay)
+  "Return a step of a chain that runs COMMAND.
+STDIN-FILE is a file that goes to the standard input.  RETRY is the
+maximum number of tries.  RETRY-DELAY is the number of seconds between
+two tries."
+  (cl-check-type command podman-runner-command)
+  (podman-runner--make-step :command command :stdin-file stdin-file
+                            :retry retry :retry-delay retry-delay))
+
+;;;;; Log entries
+
+(cl-defstruct (podman-runner-entry
+               (:constructor podman-runner--make-entry)
+               (:copier nil))
+  "An entry of the events log.  KIND and HEADLINE are strings.  BODY is a
+string or nil."
+  kind headline body)
+
+;; lisp/podman-runner/podman-runner-tests.el tests the entries.
+(defun podman-runner--sync-entries (cmd status output stderr)
+  "Return the entries for CMD that waited, with STATUS, OUTPUT and STDERR.
+The \"sync\" entry comes first.  If STDERR is not empty, a \"stderr\" entry
+follows."
+  (let* ((short (podman-runner--headline cmd))
+         (headline (podman-runner--format "%s (exit %s)" short status))
+         (sync (podman-runner--make-entry :kind "sync" :headline headline
+                                          :body output))
+         (error-entry (podman-runner--make-entry :kind "stderr"
+                                                 :headline short
+                                                 :body stderr)))
+    (if (> (length stderr) 0)
+        (list sync error-entry)
+      (list sync))))
+
+(defun podman-runner--start-entry (cmd output-name detail)
+  "Return the entry for the start of CMD with its output in OUTPUT-NAME.
+DETAIL is the text before the directory in the headline, for example the
+name of the stack."
+  (let* ((workdir (podman-runner-command-workdir cmd))
+         (line (podman-runner-shell-command cmd))
+         (untrimmed (podman-runner--format "%s %s" (or detail "") workdir))
+         (headline (podman-runner--trim untrimmed))
+         (body (podman-runner--format "%s\nOutput in %s\n" line
+                                      output-name)))
+    (podman-runner--make-entry :kind "start" :headline headline :body body)))
+
+(defun podman-runner--dry-run-entry (cmd detail)
+  "Return the entry for the dry run of CMD.  DETAIL is the headline."
+  (let* ((line (podman-runner-shell-command cmd))
+         (headline (podman-runner--trim (or detail ""))))
+    (podman-runner--make-entry :kind "dry run" :headline headline :body line)))
+
+(defun podman-runner--live-start-entry (cmd)
+  "Return the entry for the start of CMD, a command that shows live output."
+  (let ((short (podman-runner--headline cmd)))
+    (podman-runner--make-entry :kind "start" :headline short)))
+
+(defun podman-runner--live-end-entry (cmd status)
+  "Return the entry for the end of CMD, with exit STATUS, after live output."
+  (let* ((short (podman-runner--headline cmd))
+         (headline (podman-runner--format "%s (exit %s)" short status)))
+    (podman-runner--make-entry :kind "sync" :headline headline)))
+
+;;;;; Runs
+
+(cl-defstruct (podman-runner-run
+               (:include podman-runner-observable)
+               (:constructor podman-runner--make-run)
+               (:copier nil))
+  "A process that started.  COMMAND is its `podman-runner-command'.  If
+QUIET is non-nil, the run logs only a failure.  STATE is `:running',
+`:exited' or `:signaled'.  CODE is the exit status or the signal number.
+STDERR is the standard error text that came so far."
+  command quiet (state :running) code (stderr ""))
+
+(cl-defun podman-runner-run (&key command quiet)
+  "Return a run of COMMAND, in the state `:running'.
+If QUIET is non-nil, the run logs only a failure."
+  (cl-check-type command podman-runner-command)
+  (podman-runner--make-run :command command :quiet quiet))
+
+(defun podman-runner--run-stderr-event (run text)
+  "Add TEXT to the standard error of RUN and tell its subscribers."
+  (let* ((cmd (podman-runner-run-command run))
+         (short (podman-runner--headline cmd))
+         (old (podman-runner-run-stderr run))
+         (entry (podman-runner--make-entry :kind "stderr" :headline short
+                                           :body text)))
+    (setf (podman-runner-run-stderr run) (concat old text))
+    (podman-runner--notify run (list :entry entry))
+    (podman-runner--notify run (list :stderr text))))
+
+(defun podman-runner--run-ended-event (run signaled code)
+  "Tell the subscribers of RUN that its process ended.
+SIGNALED is non-nil if a signal ended it.  CODE is the exit status or the
+signal number.  Ignore the event if RUN has ended already."
+  (when (eq (podman-runner-run-state run) :running)
+    (let* ((cmd (podman-runner-run-command run))
+           (quiet (podman-runner-run-quiet run))
+           (short (podman-runner--headline cmd))
+           (word (if signaled "signal" "exit"))
+           (kind (podman-runner--format "%s %d" word code))
+           (line (podman-runner--format "\nProcess finished: %s [%s]\n"
+                                        short kind))
+           (entry (podman-runner--make-entry :kind kind :headline short))
+           (status (and (not signaled) code))
+           ;; A quiet process is for a check that runs often, such as a
+           ;; linter.  A linter exits with 1 if it finds errors in the
+           ;; code, and a new check kills the earlier process with a
+           ;; signal.  These normal ends would fill the events log.
+           (failed (and (not signaled) (not (memq code '(0 1))))))
+      (setf (podman-runner-run-state run) (if signaled :signaled :exited))
+      (setf (podman-runner-run-code run) code)
+      (when (or (not quiet) failed)
+        (podman-runner--notify run (list :entry entry)))
+      (unless quiet
+        (podman-runner--notify run (list :status-line line)))
+      ;; Last, so that a subscriber of the caller sees the whole standard
+      ;; error.
+      (podman-runner--notify run (list :ended status)))))
+
+;; lisp/podman-runner/podman-runner-tests.el tests the events.
+(defun podman-runner-run-handle (run event)
+  "Give EVENT, a change of the process of RUN, to RUN.
+EVENT is `(:stderr TEXT)' or `(:ended SIGNALED CODE)'.  RUN changes its
+state and tells its subscribers: `(:entry ENTRY)' for the log,
+`(:stderr TEXT)', `(:status-line LINE)' and, last, `(:ended STATUS)'."
+  (cl-check-type run podman-runner-run)
+  (cl-ecase (car event)
+    (:stderr (podman-runner--run-stderr-event run (nth 1 event)))
+    (:ended (podman-runner--run-ended-event run (nth 1 event)
+                                            (nth 2 event)))))
+
+;;;;; Chains
+
+(cl-defstruct (podman-runner-chain
+               (:include podman-runner-observable)
+               (:constructor podman-runner--make-chain)
+               (:copier nil))
+  "Steps that run one after the other.
+STEPS is a list of `podman-runner-step'.  INDEX is the number of the
+current step, from 1.  TOTAL is the number of steps.  TRIES is the number
+of the try of the current step.  LABEL names the chain in the messages.
+STATE is `:idle', `:running', `:done' or `:failed'.  RUNNER is a function
+that gets the chain, a step and a delay in seconds, and starts the step
+after the delay.  It calls `podman-runner-chain-handle' when the step
+ends."
+  steps (index 1) total (tries 1) label (state :idle) runner)
+
+(cl-defun podman-runner-chain (&key steps label runner)
+  "Return a chain of STEPS, in the state `:idle'.
+LABEL names the chain in the messages.  RUNNER is a function that gets
+the chain, a step and a delay in seconds, and starts the step."
+  (cl-check-type steps cons)
+  (cl-check-type label string)
+  (dolist (step steps)
+    (cl-check-type step podman-runner-step))
+  (podman-runner--make-chain :steps steps :total (length steps)
+                             :label label :runner runner))
+
+(defun podman-runner-chain-current-step (chain)
+  "Return the current step of CHAIN."
+  (cl-check-type chain podman-runner-chain)
+  (let ((steps (podman-runner-chain-steps chain))
+        (position (1- (podman-runner-chain-index chain))))
+    (nth position steps)))
+
+(defun podman-runner--chain-announce (chain)
+  "Tell the subscribers of CHAIN that its current step starts.
+The event is `(:step KIND HEADLINE COMMAND-LINE)'."
+  (let* ((step (podman-runner-chain-current-step chain))
+         (command (podman-runner-step-command step))
+         (retry (podman-runner-step-retry step))
+         (tries (podman-runner-chain-tries chain))
+         (index (podman-runner-chain-index chain))
+         (total (podman-runner-chain-total chain))
+         (line (podman-runner-shell-command command))
+         (command-line (concat line "\n"))
+         (short (podman-runner--headline command))
+         (kind (if (> tries 1)
+                   (podman-runner--format "retry %d/%d" tries retry)
+                 (podman-runner--format "step %d/%d" index total))))
+    (podman-runner--notify chain (list :step kind short command-line))))
+
+(defun podman-runner--chain-run-step (chain delay)
+  "Call the runner of CHAIN for its current step, after DELAY seconds."
+  (let ((runner (podman-runner-chain-runner chain))
+        (step (podman-runner-chain-current-step chain)))
+    (funcall runner chain step delay)))
+
+(defun podman-runner-chain-start (chain)
+  "Start the first step of CHAIN."
+  (cl-check-type chain podman-runner-chain)
+  (setf (podman-runner-chain-state chain) :running)
+  (podman-runner--chain-announce chain)
+  (podman-runner--chain-run-step chain 0))
+
+(defun podman-runner--chain-fail (chain)
+  "Set CHAIN to `:failed' and tell its subscribers."
+  (let* ((index (podman-runner-chain-index chain))
+         (total (podman-runner-chain-total chain))
+         (label (podman-runner-chain-label chain))
+         (headline (podman-runner--format "step %d/%d" index total))
+         (entry (podman-runner--make-entry :kind "steps failed"
+                                           :headline headline)))
+    (setf (podman-runner-chain-state chain) :failed)
+    (podman-runner--notify chain (list :entry entry))
+    (podman-runner--notify chain (list :failed label index total))))
+
+(defun podman-runner--chain-exited (chain status)
+  "Move CHAIN on after its current step exited with STATUS.
+Start the next step, retry the step or stop."
+  (let* ((step (podman-runner-chain-current-step chain))
+         (retry (podman-runner-step-retry step))
+         (retry-delay (or (podman-runner-step-retry-delay step) 0))
+         (tries (podman-runner-chain-tries chain))
+         (index (podman-runner-chain-index chain))
+         (total (podman-runner-chain-total chain))
+         (label (podman-runner-chain-label chain)))
+    (cond
+     ((and (eql status 0) (< index total))
+      (setf (podman-runner-chain-index chain) (1+ index))
+      (setf (podman-runner-chain-tries chain) 1)
+      (podman-runner--chain-announce chain)
+      (podman-runner--chain-run-step chain 0))
+     ((eql status 0)
+      (setf (podman-runner-chain-state chain) :done)
+      (podman-runner--notify chain (list :done label)))
+     ((and retry (< tries retry))
+      (setf (podman-runner-chain-tries chain) (1+ tries))
+      (podman-runner--chain-announce chain)
+      (podman-runner--chain-run-step chain retry-delay))
+     (t
+      (podman-runner--chain-fail chain)))))
+
+;; lisp/podman-runner/podman-runner-tests.el tests the chain.
+(defun podman-runner-chain-handle (chain event)
+  "Give EVENT, a change of the current step of CHAIN, to CHAIN.
+EVENT is `(:exited STATUS)'.  CHAIN tells its subscribers `(:step KIND
+HEADLINE COMMAND-LINE)' when a step or a retry starts, `(:entry ENTRY)'
+and `(:failed LABEL INDEX TOTAL)' when it stops, and `(:done LABEL)' when
+all the steps passed."
+  (cl-check-type chain podman-runner-chain)
+  (cl-ecase (car event)
+    (:exited (podman-runner--chain-exited chain (nth 1 event)))))
+
+;;;; View
 
 (define-derived-mode podman-runner-events-mode special-mode
   "Podman-Runner-Events"
@@ -250,10 +701,6 @@ CONTAINER-WORKDIR is non-nil, it is the directory in the container."
   (let ((workdir (podman-runner-stack-workdir stack)))
     (podman-runner--events-buffer workdir)))
 
-(defun podman-runner--timestamp ()
-  "Return the current time for an entry of the events buffer."
-  (format-time-string "%H:%M:%S.%3N"))
-
 (defun podman-runner--window-at-end-p (window)
   "Return non-nil if the point of WINDOW is at the end of its buffer.
 The current buffer must be the buffer of WINDOW."
@@ -261,17 +708,18 @@ The current buffer must be the buffer of WINDOW."
         (position (window-point window)))
     (= position end)))
 
-;; lisp/podman-runner/podman-runner-tests.el tests the entries.
-(defun podman-runner--log (workdir kind headline &optional body)
-  "Add an entry to the events buffer of WORKDIR.
+(defun podman-runner--insert-entry (workdir entry time)
+  "Add the log ENTRY, made at TIME, to the events buffer of WORKDIR.
 The entry has the line \"[KIND] TIME HEADLINE\" and then BODY.  Like
 Eglot, only the windows with the point at the end follow the buffer."
   (let* ((buffer (podman-runner--events-buffer workdir))
-         (time (podman-runner--timestamp))
+         (kind (podman-runner-entry-kind entry))
+         (headline (podman-runner-entry-headline entry))
+         (body (podman-runner-entry-body entry))
          (head (format "[%s] %s %s\n" kind time headline))
          (tail (or body ""))
-         (entry (concat head tail))
-         (ends-with-newline (string-suffix-p "\n" entry)))
+         (text (concat head tail))
+         (ends-with-newline (string-suffix-p "\n" text)))
     (with-current-buffer buffer
       (let* ((inhibit-read-only t)
              (windows (get-buffer-window-list buffer nil t))
@@ -279,176 +727,11 @@ Eglot, only the windows with the point at the end follow the buffer."
                                     windows)))
         (save-excursion
           (goto-char (point-max))
-          (insert entry)
+          (insert text)
           (unless ends-with-newline
             (insert "\n")))
         (dolist (window following)
           (set-window-point window (point-max)))))))
-
-(cl-defun podman-runner-log (stack &key kind headline body)
-  "Add an entry to the events buffer of STACK.
-The entry has the line \"[KIND] TIME HEADLINE\" and then BODY."
-  (cl-check-type stack podman-runner-stack)
-  (cl-check-type kind string)
-  (cl-check-type headline string)
-  (let ((workdir (podman-runner-stack-workdir stack)))
-    (podman-runner--log workdir kind headline body)))
-
-;;;; Synchronous lookups
-
-;; lisp/podman-runner/podman-runner-tests.el tests this function
-;; with a stub of `call-process'.
-(defun podman-runner-run-sync (cmd)
-  "Run CMD with `call-process'.  Return (STATUS . OUTPUT).
-Log the call and its standard error in the events buffer."
-  (cl-check-type cmd podman-runner-command)
-  (podman-runner--require-program cmd)
-  (let* ((words (podman-runner-command-words cmd))
-         (workdir (podman-runner-command-workdir cmd))
-         (program (car words))
-         (args (cdr words)))
-    (let* ((default-directory workdir)
-           (stderr-file (make-temp-file "podman-runner-stderr"))
-           (destination (list t stderr-file))
-           (short (podman-runner--headline cmd))
-           status output stderr)
-      (unwind-protect
-          (progn
-            (with-temp-buffer
-              (setq status (apply #'call-process program nil destination nil
-                                  args))
-              (setq output (buffer-string)))
-            (with-temp-buffer
-              (insert-file-contents stderr-file)
-              (setq stderr (buffer-string))))
-        (delete-file stderr-file))
-      (let ((headline (format "%s (exit %s)" short status)))
-        (podman-runner--log workdir "sync" headline output))
-      (unless (string-empty-p stderr)
-        (podman-runner--log workdir "stderr" short stderr))
-      (cons status output))))
-
-(cl-defun podman-runner-project-containers (stack &key all)
-  "Return the names of the running containers of the project of STACK.
-If ALL is non-nil, also return the stopped containers."
-  (cl-check-type stack podman-runner-stack)
-  (let ((project (podman-runner-stack-project stack)))
-    (cl-check-type project string)
-    (let* ((subcommand (if all '("ps" "-a") '("ps")))
-           (label (concat "label=io.podman.compose.project=" project))
-           (options (list "--format" "{{.Names}}" "--filter" label))
-           (args (append subcommand options))
-           (command (apply #'podman-runner-podman stack args))
-           (result (podman-runner-run-sync command))
-           (status (car result))
-           (output (cdr result)))
-      (unless (eql status 0)
-        (user-error "podman ps failed.  See the events buffer"))
-      (split-string output "\n" t))))
-
-;; lisp/podman-runner/podman-runner-tests.el tests this function.
-(defun podman-runner-services (stack)
-  "Return the service names of the compose files of STACK."
-  (cl-check-type stack podman-runner-stack)
-  (let* ((command (podman-runner-compose stack "config" "--services"))
-         (result (podman-runner-run-sync command))
-         (status (car result))
-         (output (cdr result)))
-    (unless (eql status 0)
-      (user-error "podman-compose config failed.  See the events buffer"))
-    (split-string output "\n" t)))
-
-;; lisp/podman-runner/podman-runner-tests.el tests the entries of this
-;; function.  lisp/freezeman/freezeman-tests.el tests it for `dev'.
-(defun podman-runner-service-container (stack service)
-  "Return the name of the running container of SERVICE of STACK."
-  (cl-check-type stack podman-runner-stack)
-  (cl-check-type service string)
-  (let ((project (podman-runner-stack-project stack)))
-    (cl-check-type project string)
-    (let* ((project-label (concat "label=io.podman.compose.project=" project))
-           (service-label (concat "label=com.docker.compose.service=" service))
-           (command (podman-runner-podman
-                     stack "ps" "--format" "{{.Names}}"
-                     "--filter" project-label "--filter" service-label))
-           (result (podman-runner-run-sync command))
-           (status (car result))
-           (output (cdr result))
-           (names (split-string output "\n" t)))
-      (unless (and (eql status 0) names)
-        (user-error "No running %s container.  See the events buffer" service))
-      (car names))))
-
-(defun podman-runner-ensure-service (stack service)
-  "Start STACK if the container of SERVICE does not run.
-\"up\" starts all the services with no inactive profile, and builds
-their missing images.  The output of \"up\" shows in the events buffer
-while it runs.  Emacs waits for \"up\" to end."
-  (cl-check-type stack podman-runner-stack)
-  (cl-check-type service string)
-  (let* (;; podman-compose ps has no --filter option.  It lists the
-         ;; containers of the project, also the stopped ones.  The
-         ;; labels are one comma-separated string.
-         (ps-command (podman-runner-compose
-                      stack "ps" "--format" "{{.State}},{{.Labels}},"))
-         (ps-result (podman-runner-run-sync ps-command))
-         (ps-output (cdr ps-result))
-         (service-regexp (regexp-quote service))
-         (running-regexp (concat "^running,\\(?:.*,\\)?"
-                                 "com\\.docker\\.compose\\.service="
-                                 service-regexp ",")))
-    (unless (string-match-p running-regexp ps-output)
-      (message "Starting the %s container..." service)
-      (let* (;; Without --no-recreate, up recreates the containers whose
-             ;; configuration changed.  No service name: in podman-compose
-             ;; 1.5.0, "up SERVICE" builds only the image of SERVICE, not
-             ;; the images of its dependencies.  A bare "up" builds each
-             ;; missing image of the services with no inactive profile.
-             (up-command (podman-runner-compose
-                          stack "up" "-d" "--no-recreate"))
-             (up-words (podman-runner-command-words up-command))
-             (workdir (podman-runner-stack-workdir stack))
-             (program (car up-words))
-             (args (cdr up-words))
-             (short (podman-runner--headline up-command))
-             (events (podman-runner--events-buffer workdir))
-             (window (display-buffer events))
-             status)
-        (when window
-          (let ((end (with-current-buffer events (point-max))))
-            (set-window-point window end)))
-        (podman-runner--log workdir "start" short)
-        ;; lisp/podman-runner/podman-runner-tests.el tests the live output.
-        ;; Not `podman-runner-run-sync': it shows the output only after the
-        ;; end, and "up" can take minutes.  With DISPLAY, `call-process'
-        ;; redisplays each time it inserts output.
-        (with-current-buffer events
-          (let ((inhibit-read-only t)
-                (default-directory workdir))
-            (save-excursion
-              (goto-char (point-max))
-              (setq status (apply #'call-process program nil events t args))
-              (goto-char (point-max))
-              (unless (bolp)
-                (insert "\n")))))
-        (let ((headline (format "%s (exit %s)" short status)))
-          (podman-runner--log workdir "sync" headline))
-        (unless (eql status 0)
-          (user-error "podman-compose up failed.  See the events buffer"))))))
-
-;;;; Runners
-
-(cl-defun podman-runner-dry-run (cmd &key detail)
-  "Log CMD as a dry run in the events buffer of its directory.
-Return the words of CMD.  DETAIL is the text of the headline, for
-example the name of the stack."
-  (cl-check-type cmd podman-runner-command)
-  (let ((workdir (podman-runner-command-workdir cmd))
-        (line (podman-runner-shell-command cmd))
-        (headline (string-trim (or detail ""))))
-    (message "%s" line)
-    (podman-runner--log workdir "dry run" headline line)
-    (podman-runner-command-words cmd)))
 
 (defun podman-runner--show (process string)
   "Insert STRING in the buffer of PROCESS, at the end of the output.
@@ -465,123 +748,317 @@ in the buffer.  So insert the text at the end of the buffer."
               (goto-char (point-max))
               (insert string))))))))
 
-;; lisp/podman-runner/podman-runner-tests.el tests this filter.
-(defun podman-runner--stderr-filter (process string)
-  "Log STRING, standard error of a command, and show it.
-PROCESS is the pipe process that receives the standard error.  If it
-has a stderr buffer, add STRING to that buffer.  Else add STRING to the
-buffer of the command."
-  (let* ((command (process-get process 'podman-runner-command))
-         (workdir (podman-runner-command-workdir command))
-         (headline (podman-runner--headline command))
-         (target (process-get process 'podman-runner-target))
-         (stderr-buffer (process-get process 'podman-runner-stderr-buffer)))
-    (podman-runner--log workdir "stderr" headline string)
-    (cond
-     ((buffer-live-p stderr-buffer)
-      (with-current-buffer stderr-buffer
+(defun podman-runner--insert-step-header (buffer kind headline)
+  "Insert the line \"=== KIND: HEADLINE ===\" at the end of BUFFER."
+  (let ((header (format "\n=== %s: %s ===\n" kind headline)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
         (goto-char (point-max))
-        (insert string)))
-     (target
-      (podman-runner--show target string)))))
+        (insert header)))))
 
-(cl-defun podman-runner-run-process
-    (cmd &key buffer (type 'pty) sentinel coding stderr-buffer
-         (filter #'comint-output-filter) quiet)
-  "Start CMD in BUFFER and return the process.
-BUFFER is a buffer or a buffer name.  TYPE is the connection type,
-`pty' or `pipe'.  SENTINEL is the sentinel of the process.  CODING is
-the coding system of the process.  FILTER is the process filter.  The
-default shows the output in a buffer in `comint-mode'.  The standard
-error goes to a pipe process, which `podman-runner--stderr-filter'
-reads.  This is what `make-comint-in-buffer' cannot do.  If
-STDERR-BUFFER is non-nil, the standard error is added to that buffer and
-not to BUFFER.  If QUIET is non-nil, `podman-runner-finish' does not add
-a status line to BUFFER."
+(defun podman-runner--report-chain-end (buffer event)
+  "Tell the user that a chain ended, after the chain event EVENT.
+EVENT is `(:done LABEL)' or `(:failed LABEL INDEX TOTAL)'.  Show BUFFER if
+the chain failed."
+  (cl-ecase (car event)
+    (:done
+     (let ((label (nth 1 event)))
+       (message "%s finished" label)))
+    (:failed
+     (let ((label (nth 1 event))
+           (index (nth 2 event))
+           (total (nth 3 event)))
+       (when (buffer-live-p buffer)
+         (display-buffer buffer))
+       (message "%s stopped at step %d/%d" label index total)))))
+
+(defun podman-runner--clear-buffer (buffer workdir)
+  "Erase BUFFER, put it in `comint-mode' and start it in WORKDIR."
+  (with-current-buffer buffer
+    (let ((inhibit-read-only t))
+      (erase-buffer))
+    (comint-mode)
+    (setq default-directory workdir)))
+
+;;;; Controller
+
+(defun podman-runner--require-program (cmd)
+  "Signal a `user-error' if the program of CMD is not installed."
+  (let ((program (podman-runner-command-program cmd)))
+    (unless (executable-find program)
+      (user-error "%s is not installed" program))))
+
+(defun podman-runner--timestamp ()
+  "Return the current time for an entry of the events buffer."
+  (format-time-string "%H:%M:%S.%3N"))
+
+(defun podman-runner--log (workdir entry)
+  "Add the `podman-runner-entry' ENTRY to the events buffer of WORKDIR."
+  (let ((time (podman-runner--timestamp)))
+    (podman-runner--insert-entry workdir entry time)))
+
+(cl-defun podman-runner-log (stack &key kind headline body)
+  "Add an entry to the events buffer of STACK.
+The entry has the line \"[KIND] TIME HEADLINE\" and then BODY."
+  (cl-check-type stack podman-runner-stack)
+  (cl-check-type kind string)
+  (cl-check-type headline string)
+  (let ((workdir (podman-runner-stack-workdir stack))
+        (entry (podman-runner--make-entry :kind kind :headline headline
+                                          :body body)))
+    (podman-runner--log workdir entry)))
+
+;;;;; Synchronous lookups
+
+;; lisp/podman-runner/podman-runner-tests.el tests this function
+;; with a stub of `call-process'.
+(defun podman-runner-run-sync (cmd)
+  "Run CMD with `call-process'.  Return a `podman-runner-result'.
+Log the call and its standard error in the events buffer."
   (cl-check-type cmd podman-runner-command)
-  (cl-check-type buffer (or buffer string))
   (podman-runner--require-program cmd)
-  (let ((workdir (podman-runner-command-workdir cmd))
-        (output (get-buffer-create buffer)))
-    (let* ((stderr (make-pipe-process
-                    :name "podman-runner-stderr"
-                    :noquery t
-                    :filter #'podman-runner--stderr-filter))
-           ;; The process starts in the directory of the command.
-           (default-directory workdir)
-           (words (podman-runner-command-words cmd))
-           (process (condition-case err
-                        (make-process
-                         :name "podman-runner"
-                         :buffer output
-                         :command words
-                         :connection-type type
-                         :coding coding
-                         :noquery t
-                         :stderr stderr
-                         :filter filter
-                         :sentinel sentinel)
-                      ;; No process uses the pipe.  Delete it, so that it
-                      ;; does not stay open.
-                      (error
-                       (delete-process stderr)
-                       (signal (car err) (cdr err))))))
-      (process-put stderr 'podman-runner-command cmd)
-      (process-put stderr 'podman-runner-target process)
-      (process-put stderr 'podman-runner-stderr-buffer stderr-buffer)
-      (process-put process 'podman-runner-command cmd)
-      (process-put process 'podman-runner-stderr stderr)
-      (process-put process 'podman-runner-quiet quiet)
-      ;; As `comint-exec' does: the output goes after the text that the
-      ;; buffer already has.
-      (with-current-buffer output
-        (let ((mark (process-mark process)))
-          (set-marker mark (point-max))))
-      process)))
+  (let* ((words (podman-runner-command-words cmd))
+         (workdir (podman-runner-command-workdir cmd))
+         (program (car words))
+         (args (cdr words))
+         (default-directory workdir)
+         (stderr-file (make-temp-file "podman-runner-stderr"))
+         (destination (list t stderr-file))
+         status output stderr)
+    (unwind-protect
+        (progn
+          (with-temp-buffer
+            (setq status (apply #'call-process program nil destination nil
+                                args))
+            (setq output (buffer-string)))
+          (with-temp-buffer
+            (insert-file-contents stderr-file)
+            (setq stderr (buffer-string))))
+      (delete-file stderr-file))
+    (let ((entries (podman-runner--sync-entries cmd status output stderr)))
+      (dolist (entry entries)
+        (podman-runner--log workdir entry)))
+    (podman-runner--make-result :status status :output output
+                                :stderr stderr)))
 
-;; lisp/podman-runner/podman-runner-tests.el tests the log of a quiet
-;; process.
-(defun podman-runner-finish (process)
-  "Log the end of PROCESS and show it in its buffer.
-If PROCESS is quiet, do not show it, and log it only if its exit
-status is not 0 or 1.  Return the exit status, or nil if a signal
-ended PROCESS.  Call this first in a sentinel.  Then the standard
-error is complete."
-  (let* ((command (process-get process 'podman-runner-command))
-         (workdir (podman-runner-command-workdir command))
-         (short (podman-runner--headline command))
-         (stderr (process-get process 'podman-runner-stderr))
-         (quiet (process-get process 'podman-runner-quiet))
+(cl-defun podman-runner-project-containers (stack &key all)
+  "Return the names of the running containers of the project of STACK.
+If ALL is non-nil, also return the stopped containers."
+  (cl-check-type stack podman-runner-stack)
+  (let* ((command (podman-runner-containers-command stack :all all))
+         (result (podman-runner-run-sync command))
+         (output (podman-runner-result-output result)))
+    (unless (podman-runner-result-ok-p result)
+      (user-error "podman ps failed.  See the events buffer"))
+    (podman-runner-parse-names output)))
+
+;; lisp/podman-runner/podman-runner-tests.el tests this function.
+(defun podman-runner-services (stack)
+  "Return the service names of the compose files of STACK."
+  (cl-check-type stack podman-runner-stack)
+  (let* ((command (podman-runner-compose stack "config" "--services"))
+         (result (podman-runner-run-sync command))
+         (output (podman-runner-result-output result)))
+    (unless (podman-runner-result-ok-p result)
+      (user-error "podman-compose config failed.  See the events buffer"))
+    (podman-runner-parse-names output)))
+
+;; lisp/podman-runner/podman-runner-tests.el tests the entries of this
+;; function.  lisp/freezeman/freezeman-tests.el tests it for `dev'.
+(defun podman-runner-service-container (stack service)
+  "Return the name of the running container of SERVICE of STACK."
+  (cl-check-type stack podman-runner-stack)
+  (cl-check-type service string)
+  (let* ((command (podman-runner-service-container-command stack service))
+         (result (podman-runner-run-sync command))
+         (output (podman-runner-result-output result))
+         (names (podman-runner-parse-names output)))
+    (unless (and (podman-runner-result-ok-p result) names)
+      (user-error "No running %s container.  See the events buffer" service))
+    (car names)))
+
+(defun podman-runner--run-up (stack)
+  "Run \"up\" for STACK, with its output live in the events buffer.
+Return the exit status."
+  (let* ((up-command (podman-runner-up-command stack))
+         (up-words (podman-runner-command-words up-command))
+         (workdir (podman-runner-stack-workdir stack))
+         (program (car up-words))
+         (args (cdr up-words))
+         (start (podman-runner--live-start-entry up-command))
+         (events (podman-runner--events-buffer workdir))
+         (window (display-buffer events))
+         status)
+    (when window
+      (let ((end (with-current-buffer events (point-max))))
+        (set-window-point window end)))
+    (podman-runner--log workdir start)
+    ;; lisp/podman-runner/podman-runner-tests.el tests the live output.
+    ;; Not `podman-runner-run-sync': it shows the output only after the
+    ;; end, and "up" can take minutes.  With DISPLAY, `call-process'
+    ;; redisplays each time it inserts output.
+    (with-current-buffer events
+      (let ((inhibit-read-only t)
+            (default-directory workdir))
+        (save-excursion
+          (goto-char (point-max))
+          (setq status (apply #'call-process program nil events t args))
+          (goto-char (point-max))
+          (unless (bolp)
+            (insert "\n")))))
+    (let ((end (podman-runner--live-end-entry up-command status)))
+      (podman-runner--log workdir end))
+    status))
+
+(defun podman-runner-ensure-service (stack service)
+  "Start STACK if the container of SERVICE does not run.
+\"up\" starts all the services with no inactive profile, and builds
+their missing images.  The output of \"up\" shows in the events buffer
+while it runs.  Emacs waits for \"up\" to end."
+  (cl-check-type stack podman-runner-stack)
+  (cl-check-type service string)
+  (let* ((state-command (podman-runner-state-command stack))
+         (state-result (podman-runner-run-sync state-command))
+         (state-output (podman-runner-result-output state-result))
+         (running (podman-runner-service-running-p state-output service)))
+    (unless running
+      (message "Starting the %s container..." service)
+      (let ((status (podman-runner--run-up stack)))
+        (unless (eql status 0)
+          (user-error "podman-compose up failed.  See the events buffer"))))))
+
+;;;;; Runners
+
+(cl-defun podman-runner-dry-run (cmd &key detail)
+  "Log CMD as a dry run in the events buffer of its directory.
+Return the words of CMD.  DETAIL is the text of the headline, for
+example the name of the stack."
+  (cl-check-type cmd podman-runner-command)
+  (let* ((workdir (podman-runner-command-workdir cmd))
+         (line (podman-runner-shell-command cmd))
+         (entry (podman-runner--dry-run-entry cmd detail)))
+    (message "%s" line)
+    (podman-runner--log workdir entry)
+    (podman-runner-command-words cmd)))
+
+;; Model objects hold only portable data.  These tables map a run or a
+;; chain to its Emacs objects.
+(defvar podman-runner--processes (make-hash-table :test 'eq :weakness 'key)
+  "Table from a `podman-runner-run' to a plist (:process P :output KIND).")
+
+(defvar podman-runner--chain-buffers
+  (make-hash-table :test 'eq :weakness 'key)
+  "Table from a `podman-runner-chain' to the buffer of its output.")
+
+(defvar podman-runner--step-chains (make-hash-table :test 'eq :weakness 'key)
+  "Table from the run of a step to its `podman-runner-chain'.")
+
+(defun podman-runner-run-process-of (run)
+  "Return the Emacs process of RUN."
+  (cl-check-type run podman-runner-run)
+  (let ((record (gethash run podman-runner--processes)))
+    (plist-get record :process)))
+
+(defun podman-runner--on-run-event (run event)
+  "Show the EVENT of RUN: log it, or show it in the buffer of its process."
+  (let* ((cmd (podman-runner-run-command run))
+         (workdir (podman-runner-command-workdir cmd))
+         (record (gethash run podman-runner--processes))
+         (process (plist-get record :process))
+         (output (plist-get record :output)))
+    (cl-case (car event)
+      (:entry (podman-runner--log workdir (nth 1 event)))
+      (:stderr (unless (eq output 'raw)
+                 (podman-runner--show process (nth 1 event))))
+      (:status-line (podman-runner--show process (nth 1 event))))))
+
+;; lisp/podman-runner/podman-runner-tests.el tests this filter.
+(defun podman-runner--stderr-filter (stderr-process string)
+  "Give STRING, standard error of a command, to the run of STDERR-PROCESS.
+STDERR-PROCESS is the pipe process that receives the standard error."
+  (let ((run (process-get stderr-process 'podman-runner-run)))
+    (podman-runner-run-handle run (list :stderr string))))
+
+(defun podman-runner--finish (process)
+  "Give the end of PROCESS to its run.
+Read the rest of its standard error first, so that the standard error of
+the run is complete."
+  (let* ((run (process-get process 'podman-runner-run))
+         (stderr-process (process-get process 'podman-runner-stderr))
          (code (process-exit-status process))
-         (signaled (eq (process-status process) 'signal))
-         (word (if signaled "signal" "exit"))
-         (kind (format "%s %d" word code))
-         (line (format "\nProcess finished: %s [%s]\n" short kind))
-         ;; A quiet process is for a check that runs often, such as a
-         ;; linter.  A linter exits with 1 if it finds errors in the
-         ;; code, and a new check kills the earlier process with a
-         ;; signal.  These normal ends would fill the events buffer.
-         (failed (and (not signaled) (not (memq code '(0 1))))))
+         (signaled (eq (process-status process) 'signal)))
     ;; The pipe of the standard error is read apart from the process.
     ;; PROCESS has ended, so its standard error is already in the pipe.
     ;; A timeout of 0 reads it with no wait.
-    (when (process-live-p stderr)
-      (accept-process-output stderr 0)
-      (delete-process stderr))
-    (when (or (not quiet) failed)
-      (podman-runner--log workdir kind short))
-    (unless quiet
-      (podman-runner--show process line))
-    (and (not signaled) code)))
+    (when (process-live-p stderr-process)
+      (accept-process-output stderr-process 0)
+      (delete-process stderr-process))
+    (podman-runner-run-handle run (list :ended signaled code))))
 
 (defun podman-runner--sentinel (process _event)
-  "Sentinel of the commands: log the end of PROCESS."
+  "Sentinel of the commands: give the end of PROCESS to its run."
   (unless (process-live-p process)
-    (podman-runner-finish process)))
+    (podman-runner--finish process)))
 
-(defun podman-runner--prepare-buffer (name workdir)
-  "Return the buffer NAME, empty and in `comint-mode', for a command in WORKDIR.
-If a process of the buffer runs, ask the user to kill it."
+(cl-defun podman-runner-run-process
+    (cmd &key buffer (type 'pty) coding quiet (output 'comint))
+  "Start CMD in BUFFER and return its `podman-runner-run'.
+BUFFER is a buffer or a buffer name.  TYPE is the connection type,
+`pty' or `pipe'.  CODING is the coding system of the process.  OUTPUT is
+`comint' (the default) or `raw'.  `comint' shows the output in a buffer
+in `comint-mode' and adds the standard error to the buffer.  `raw' only
+inserts the standard output, as it comes.  In both cases the standard
+error goes to a pipe process, which `podman-runner--stderr-filter' reads.
+This is what `make-comint-in-buffer' cannot do.  The run keeps the
+standard error.  If QUIET is non-nil, the run adds no status line to
+BUFFER.  Use `podman-runner-subscribe' on the run to know its end."
+  (cl-check-type cmd podman-runner-command)
+  (cl-check-type buffer (or buffer string))
+  (cl-check-type output (member comint raw))
+  (podman-runner--require-program cmd)
+  (let* ((workdir (podman-runner-command-workdir cmd))
+         (output-buffer (get-buffer-create buffer))
+         (run (podman-runner-run :command cmd :quiet quiet))
+         (stderr-process (make-pipe-process
+                          :name "podman-runner-stderr"
+                          :noquery t
+                          :filter #'podman-runner--stderr-filter))
+         ;; The process starts in the directory of the command.
+         (default-directory workdir)
+         (words (podman-runner-command-words cmd))
+         (filter (if (eq output 'raw) nil #'comint-output-filter))
+         (process (condition-case err
+                      (make-process
+                       :name "podman-runner"
+                       :buffer output-buffer
+                       :command words
+                       :connection-type type
+                       :coding coding
+                       :noquery t
+                       :stderr stderr-process
+                       :filter filter
+                       :sentinel #'podman-runner--sentinel)
+                    ;; No process uses the pipe.  Delete it, so that it
+                    ;; does not stay open.
+                    (error
+                     (delete-process stderr-process)
+                     (signal (car err) (cdr err)))))
+         (record (list :process process :output output)))
+    (process-put stderr-process 'podman-runner-run run)
+    (process-put process 'podman-runner-run run)
+    (process-put process 'podman-runner-stderr stderr-process)
+    (puthash run record podman-runner--processes)
+    (podman-runner-subscribe run #'podman-runner--on-run-event)
+    ;; As `comint-exec' does: the output goes after the text that the
+    ;; buffer already has.
+    (with-current-buffer output-buffer
+      (let ((mark (process-mark process)))
+        (set-marker mark (point-max))))
+    run))
+
+(defun podman-runner--kill-old-process (name)
+  "Ask the user to kill the process of the buffer NAME, if it has one.
+Signal a `user-error' if the user does not agree."
   (let* ((buffer (get-buffer-create name))
          (old (get-buffer-process buffer)))
     (when old
@@ -589,47 +1066,37 @@ If a process of the buffer runs, ask the user to kill it."
         (unless (yes-or-no-p question)
           (user-error "The command did not start")))
       (delete-process old))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer))
-      (comint-mode)
-      (setq default-directory workdir))
     buffer))
 
-(defun podman-runner--log-start (cmd buffer detail)
-  "Log the start of CMD with its output in BUFFER.
-DETAIL is the text before the directory in the headline, for example
-the name of the stack."
-  (let* ((workdir (podman-runner-command-workdir cmd))
-         (line (podman-runner-shell-command cmd))
-         (name (buffer-name buffer))
-         (untrimmed (format "%s %s" (or detail "") workdir))
-         (headline (string-trim untrimmed))
-         (body (format "%s\nOutput in %s\n" line name)))
-    (podman-runner--log workdir "start" headline body)))
+(defun podman-runner--prepare-buffer (name workdir)
+  "Return the buffer NAME, empty and in `comint-mode', for a command in WORKDIR.
+If a process of the buffer runs, ask the user to kill it."
+  (let ((buffer (podman-runner--kill-old-process name)))
+    (podman-runner--clear-buffer buffer workdir)
+    buffer))
 
 (cl-defun podman-runner-run-comint
-    (cmd &key buffer detail (type 'pty) sentinel (display #'pop-to-buffer))
-  "Start CMD in the comint buffer named BUFFER.  Return the process.
+    (cmd &key buffer detail (type 'pty) (display #'pop-to-buffer))
+  "Start CMD in the comint buffer named BUFFER.  Return its run.
 The buffer is empty before the start.  DETAIL is the text of the
-headline of the log entry.  TYPE is the connection type.  SENTINEL is
-the sentinel of the process.  The default logs the end.  DISPLAY is a
+headline of the log entry.  TYPE is the connection type.  DISPLAY is a
 function that shows the buffer after the start, or nil."
   (cl-check-type cmd podman-runner-command)
   (cl-check-type buffer string)
-  (let ((workdir (podman-runner-command-workdir cmd))
-        (end-sentinel (or sentinel #'podman-runner--sentinel)))
+  (let ((workdir (podman-runner-command-workdir cmd)))
     ;; Before the buffer is prepared: an error must not kill a process.
     (podman-runner--require-program cmd)
-    (let ((output (podman-runner--prepare-buffer buffer workdir)))
-      (podman-runner--log-start cmd output detail)
-      (let ((process (podman-runner-run-process
-                      cmd :buffer output :type type :sentinel end-sentinel)))
+    (let* ((output (podman-runner--prepare-buffer buffer workdir))
+           (output-name (buffer-name output))
+           (entry (podman-runner--start-entry cmd output-name detail)))
+      (podman-runner--log workdir entry)
+      (let ((run (podman-runner-run-process
+                  cmd :buffer output :type type)))
         (when display
           (funcall display output))
-        process))))
+        run))))
 
-;;;; Steps
+;;;;; Steps
 
 (defconst podman-runner-chunk-size 65536
   "Number of bytes that `podman-runner--send-chunk' sends at a time.")
@@ -656,97 +1123,80 @@ chunk, close the standard input."
           (run-at-time 0 nil #'podman-runner--send-chunk process file end)
         (process-send-eof process)))))
 
-(defun podman-runner--start-step (buffer label steps index total tries)
-  "Start the first of STEPS in BUFFER.
-LABEL names the chain in the end message.  INDEX and TOTAL give the
-place of the step in the chain.  TRIES is the number of the try of a
-step with :retry."
-  (when (buffer-live-p buffer)
-    (let* ((step (car steps))
-           (command (plist-get step :command))
-           (workdir (podman-runner-command-workdir command))
-           (stdin-file (plist-get step :stdin-file))
-           (retry (plist-get step :retry))
-           (line (podman-runner-shell-command command))
-           (command-line (concat line "\n"))
-           (short (podman-runner--headline command))
-           (kind (if (> tries 1)
-                     (format "retry %d/%d" tries retry)
-                   (format "step %d/%d" index total)))
-           (header (format "\n=== %s: %s ===\n" kind short))
-           (coding (and stdin-file '(utf-8-unix . no-conversion))))
-      (podman-runner--log workdir kind short command-line)
-      (with-current-buffer buffer
-        (let ((inhibit-read-only t))
-          (goto-char (point-max))
-          (insert header)))
-      (let ((process (podman-runner-run-process
-                      command :buffer buffer :type 'pipe
-                      :sentinel #'podman-runner--step-sentinel
-                      :coding coding))
-            (state (list :buffer buffer :steps steps :index index
-                         :total total :tries tries :label label)))
-        (process-put process 'podman-runner-state state)
-        (when stdin-file
-          (podman-runner--send-chunk process stdin-file 0))))))
+(defun podman-runner--on-step-run-event (run event)
+  "Give the end of the run of a step, RUN, to its chain.
+EVENT is an event of RUN."
+  (when (eq (car event) :ended)
+    (let ((chain (gethash run podman-runner--step-chains))
+          (status (nth 1 event)))
+      (podman-runner-chain-handle chain (list :exited status)))))
 
-(defun podman-runner--step-sentinel (process _event)
-  "Sentinel of a step: start the next step, retry or stop."
-  (unless (process-live-p process)
-    (let* ((status (podman-runner-finish process))
-           (state (process-get process 'podman-runner-state))
-           (buffer (plist-get state :buffer))
-           (steps (plist-get state :steps))
-           (index (plist-get state :index))
-           (total (plist-get state :total))
-           (tries (plist-get state :tries))
-           (label (plist-get state :label))
-           (step (car steps))
-           (command (plist-get step :command))
-           (workdir (podman-runner-command-workdir command))
-           (retry (plist-get step :retry))
-           (retry-delay (or (plist-get step :retry-delay) 0))
-           (later (cdr steps))
-           (next-index (1+ index))
-           (next-tries (1+ tries)))
-      (cond
-       ((eql status 0)
-        (if later
-            (podman-runner--start-step buffer label later next-index total 1)
-          (message "%s finished" label)))
-       ((and retry (< tries retry))
-        (run-at-time retry-delay nil
-                     #'podman-runner--start-step
-                     buffer label steps index total next-tries))
-       (t
-        (let ((headline (format "step %d/%d" index total)))
-          (podman-runner--log workdir "steps failed" headline))
-        (when (buffer-live-p buffer)
-          (display-buffer buffer))
-        (message "%s stopped at step %d/%d" label index total))))))
+(defun podman-runner--start-step (chain step)
+  "Start the process of STEP of CHAIN.
+Do nothing if the buffer of CHAIN is dead."
+  (let ((buffer (gethash chain podman-runner--chain-buffers)))
+    (when (buffer-live-p buffer)
+      (let* ((command (podman-runner-step-command step))
+             (stdin-file (podman-runner-step-stdin-file step))
+             (coding (and stdin-file '(utf-8-unix . no-conversion)))
+             (run (podman-runner-run-process
+                   command :buffer buffer :type 'pipe :coding coding)))
+        (puthash run chain podman-runner--step-chains)
+        (podman-runner-subscribe run #'podman-runner--on-step-run-event)
+        (when stdin-file
+          (let ((process (podman-runner-run-process-of run)))
+            (podman-runner--send-chunk process stdin-file 0)))))))
+
+(defun podman-runner--run-step (chain step delay)
+  "Runner of a chain: start STEP of CHAIN after DELAY seconds."
+  (if (> delay 0)
+      (run-at-time delay nil #'podman-runner--start-step chain step)
+    (podman-runner--start-step chain step)))
+
+(defun podman-runner--on-chain-event (chain event)
+  "Show the EVENT of CHAIN: log it and write in its buffer."
+  (let* ((buffer (gethash chain podman-runner--chain-buffers))
+         (step (podman-runner-chain-current-step chain))
+         (command (podman-runner-step-command step))
+         (workdir (podman-runner-command-workdir command)))
+    (cl-case (car event)
+      (:step
+       (when (buffer-live-p buffer)
+         (let* ((kind (nth 1 event))
+                (headline (nth 2 event))
+                (command-line (nth 3 event))
+                (entry (podman-runner--make-entry :kind kind
+                                                  :headline headline
+                                                  :body command-line)))
+           (podman-runner--log workdir entry)
+           (podman-runner--insert-step-header buffer kind headline))))
+      (:entry (podman-runner--log workdir (nth 1 event)))
+      ((:done :failed) (podman-runner--report-chain-end buffer event)))))
 
 (cl-defun podman-runner-run-steps (steps &key buffer label)
   "Run STEPS in order in the comint buffer named BUFFER.
-Each step is a plist with :command (a `podman-runner-command') and
-maybe :stdin-file, :retry and :retry-delay.  The buffer starts in the
-directory of the first command.  Stop at the first step that fails.
-LABEL names the chain in the end message, for example \"Restore\".
-Return STEPS."
+Each step is a `podman-runner-step'.  The buffer starts in the directory
+of the first command.  Stop at the first step that fails.  LABEL names
+the chain in the end message, for example \"Restore\".  Return the
+`podman-runner-chain'."
   (cl-check-type buffer string)
   (cl-check-type label string)
   (dolist (step steps)
-    (let ((command (plist-get step :command)))
-      (cl-check-type command podman-runner-command)
+    (cl-check-type step podman-runner-step)
+    (let ((command (podman-runner-step-command step)))
       (podman-runner--require-program command)))
-  (let* ((first-command (plist-get (car steps) :command))
+  (let* ((first-command (podman-runner-step-command (car steps)))
          (workdir (podman-runner-command-workdir first-command))
          (output (podman-runner--prepare-buffer buffer workdir))
-         (total (length steps)))
-    (podman-runner--start-step output label steps 1 total 1)
+         (chain (podman-runner-chain :steps steps :label label
+                                     :runner #'podman-runner--run-step)))
+    (podman-runner-subscribe chain #'podman-runner--on-chain-event)
+    (puthash chain output podman-runner--chain-buffers)
+    (podman-runner-chain-start chain)
     (pop-to-buffer output)
-    steps))
+    chain))
 
-;;;; TRAMP shell
+;;;;; TRAMP shell
 
 (cl-defun podman-runner-tramp-shell (container &key directory buffer)
   "Open a shell in CONTAINER through TRAMP, at DIRECTORY.
@@ -755,7 +1205,7 @@ it."
   (cl-check-type container string)
   (cl-check-type directory string)
   (cl-check-type buffer string)
-  (let* ((remote (concat "/podman:" container ":" directory))
+  (let* ((remote (podman-runner--tramp-directory container directory))
          (shell-buffer (get-buffer-create buffer)))
     ;; `shell' starts the shell in the default-directory of the buffer.
     (unless (comint-check-proc shell-buffer)

@@ -159,16 +159,156 @@ empty."
 A relative extra file is relative to the root."
   (let ((base '("/srv/freezeman/oci/compose.prod.yaml"
                 "/srv/freezeman/oci/compose.dev.yaml")))
-    (let* ((freezeman-compose-extra-files nil)
-           (stack (freezeman--stack "/srv/freezeman/")))
+    (let ((stack (freezeman--dev-stack "/srv/freezeman/" nil)))
       (should (equal (podman-runner-stack-files stack) base))
       (should (equal (podman-runner-stack-workdir stack) "/srv/freezeman/"))
       (should (equal (podman-runner-stack-project stack) "freezeman")))
-    (let* ((freezeman-compose-extra-files '("/opt/a.yaml" "oci/b.yaml"))
-           (stack (freezeman--stack "/srv/freezeman/")))
+    (let ((stack (freezeman--dev-stack "/srv/freezeman/"
+                                       '("/opt/a.yaml" "oci/b.yaml"))))
       (should (equal (podman-runner-stack-files stack)
                      (append base '("/opt/a.yaml"
                                     "/srv/freezeman/oci/b.yaml")))))))
+
+(ert-deftest freezeman-tests-current-stacks ()
+  "The Controller gives the options to the Model."
+  (let* ((freezeman-compose-extra-files '("/opt/a.yaml"))
+         (freezeman-podman-stack 'dev)
+         (dev (freezeman--current-dev-stack "/srv/freezeman/"))
+         (menu-dev (freezeman--current-menu-stack "/srv/freezeman/")))
+    (should (equal (podman-runner-stack-files dev)
+                   (podman-runner-stack-files menu-dev)))
+    (should (member "/opt/a.yaml" (podman-runner-stack-files dev)))
+    (let* ((freezeman-podman-stack 'prod)
+           (menu-prod (freezeman--current-menu-stack "/srv/freezeman/")))
+      (should (equal (podman-runner-stack-files menu-prod)
+                     '("/srv/freezeman/oci/compose.prod.yaml"))))))
+
+(ert-deftest freezeman-tests-model-stack-kinds ()
+  (let ((prod (freezeman--menu-stack "/srv/freezeman/" 'prod '("/x.yaml")))
+        (dev (freezeman--menu-stack "/srv/freezeman/" 'dev '("/x.yaml"))))
+    (should (equal (podman-runner-stack-files prod)
+                   '("/srv/freezeman/oci/compose.prod.yaml")))
+    (should (equal (car (last (podman-runner-stack-files dev))) "/x.yaml"))
+    (should (equal (podman-runner-stack-project prod) "freezeman")))
+  (should (eq (freezeman--other-stack-kind 'dev) 'prod))
+  (should (eq (freezeman--other-stack-kind 'prod) 'dev))
+  (should (equal (freezeman--default-service 'dev) "dev"))
+  (should (equal (freezeman--default-service 'prod) "backend"))
+  (should (equal (freezeman--default-container-command 'dev) "bash"))
+  (should (equal (freezeman--default-container-command 'prod) "sh")))
+
+(defun freezeman-tests--model-stack ()
+  "Return a dev stack in /srv/freezeman/ with no extra file."
+  (freezeman--dev-stack "/srv/freezeman/" nil))
+
+(ert-deftest freezeman-tests-model-commands ()
+  "The builders return the words of each command, and run nothing."
+  (let* ((stack (freezeman-tests--model-stack))
+         (head '("podman-compose"
+                 "-f" "/srv/freezeman/oci/compose.prod.yaml"
+                 "-f" "/srv/freezeman/oci/compose.dev.yaml")))
+    (should (equal (podman-runner-command-words
+                    (freezeman--mount-check-command stack "/srv/freezeman/"))
+                   (append head '("exec" "-T" "dev" "test" "-d"
+                                  "/srv/freezeman/"))))
+    (should (equal (butlast (podman-runner-command-words
+                             (freezeman--tools-check-command stack)))
+                   (append head '("exec" "-T" "dev" "sh" "-c"))))
+    (should (equal (podman-runner-command-words
+                    (freezeman--runserver-command stack))
+                   (append head '("exec" "dev" "python" "backend/manage.py"
+                                  "runserver" "127.0.0.1:8001"))))
+    (should (equal (podman-runner-command-words
+                    (freezeman--npm-start-command stack))
+                   (append head '("exec" "dev" "npm" "--prefix" "frontend"
+                                  "start" "--" "--host" "0.0.0.0"))))
+    (should (equal (butlast (podman-runner-command-words
+                             (freezeman--django-shell-command stack)))
+                   (append head '("exec" "dev" "sh" "-c"))))
+    (should (equal (butlast (podman-runner-command-words
+                             (freezeman--psql-command stack)))
+                   (append head '("exec" "db" "sh" "-c"))))
+    (should (string-match-p
+             "exec psql --no-readline"
+             (car (last (podman-runner-command-words
+                         (freezeman--psql-command stack))))))
+    (should (string-match-p
+             "npm i -g --prefix /opt/lsp"
+             (car (last (podman-runner-command-words
+                         (freezeman--install-tools-command stack))))))
+    (should (equal (podman-runner-command-words
+                    (freezeman--language-server-command stack t))
+                   (append head '("exec" "-T" "dev"
+                                  "basedpyright-langserver" "--stdio"))))
+    (should (equal (podman-runner-command-words
+                    (freezeman--eslint-command stack "/srv/freezeman/frontend"
+                                               "/f/a.js"))
+                   (append head '("exec" "-T" "--workdir"
+                                  "/srv/freezeman/frontend" "dev" "eslint_d"
+                                  "--stdin" "--stdin-filename" "/f/a.js"
+                                  "--format" "json"))))))
+
+(ert-deftest freezeman-tests-model-eglot-contact-words ()
+  (let ((words '("podman-compose" "exec")))
+    (should (equal (freezeman--eglot-contact-words words t "/ts") words))
+    (should (equal (freezeman--eglot-contact-words words nil nil) words))
+    (should (equal (freezeman--eglot-contact-words words nil "/ts")
+                   (append words '(:initializationOptions
+                                   (:tsserver (:path "/ts"))))))
+    (should (equal (freezeman--language-server t) "basedpyright-langserver"))
+    (should (equal (freezeman--language-server nil)
+                   "typescript-language-server"))))
+
+(ert-deftest freezeman-tests-model-args ()
+  (should (equal (freezeman--in-service-args "exec" '("-T") "dev"
+                                             '("ls" "-l"))
+                 '("exec" "-T" "dev" "ls" "-l")))
+  (should (equal (freezeman--color-logs-args '("a" "b"))
+                 '("logs" "-f" "--names" "--color" "a" "b"))))
+
+(ert-deftest freezeman-tests-model-eslint-findings ()
+  "A message with a line is a finding.  The type follows the severity."
+  (let* ((results (json-parse-string freezeman-tests--eslint-output
+                                     :object-type 'plist :array-type 'list
+                                     :null-object nil :false-object nil))
+         (findings (freezeman--eslint-findings results)))
+    (should (= (length findings) 2))
+    (should (equal (nth 0 findings)
+                   '(:line 1 :column 7 :end-line 1 :end-column 8
+                     :type :error :text "'a' is unused. [no-unused-vars]")))
+    (should (equal (nth 1 findings)
+                   '(:line 2 :column 1 :end-line nil :end-column nil
+                     :type :warning :text "Parsing note.")))))
+
+(ert-deftest freezeman-tests-model-eslint-outcome ()
+  (let ((results '((:messages ((:line 3 :message "m" :severity 2))))))
+    (should (eq (car (freezeman--eslint-outcome nil 0 results "")) :findings))
+    (should (eq (car (freezeman--eslint-outcome nil 1 results "")) :findings))
+    (should (equal (freezeman--eslint-outcome nil 2 nil " not found\n")
+                   '(:panic "eslint_d in dev failed (2): not found")))
+    (should (equal (freezeman--eslint-outcome t 15 nil "")
+                   '(:panic "eslint_d in dev failed (15): ")))
+    (should (freezeman--eslint-parsable-p nil 1))
+    (should-not (freezeman--eslint-parsable-p t 0))
+    (should-not (freezeman--eslint-parsable-p nil 2))))
+
+(ert-deftest freezeman-tests-model-restore-steps ()
+  "The restore steps have the retry, the stdin file and the optional steps."
+  (let* ((stack (freezeman-tests--model-stack))
+         (all (freezeman--restore-steps stack "/b/x.gz" t t))
+         (plain (freezeman--restore-steps stack "/b/x.gz" nil nil)))
+    (should (= (length all) 8))
+    (should (= (length plain) 6))
+    (should (= (podman-runner-step-retry (nth 3 all)) 60))
+    (should (= (podman-runner-step-retry-delay (nth 3 all)) 2))
+    (should (equal (podman-runner-step-stdin-file (nth 4 all)) "/b/x.gz"))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-step-command (nth 1 all)))
+                   '("podman" "volume" "rm" "freezeman_pgdata")))))
+
+(ert-deftest freezeman-tests-view-text ()
+  (should (equal (freezeman--stack-description 'dev) "Stack: dev"))
+  (should (equal (freezeman--stack-detail 'prod) "(prod)")))
 
 (ert-deftest freezeman-tests-compose-default-file ()
   "The default extra file is compose.emacs.yaml of the package."
@@ -393,9 +533,24 @@ A relative extra file is relative to the root."
                      "-f" "/srv/freezeman/oci/compose.dev.yaml"
                      "exec" "-T" "dev" "sh" "-c")))
     (should (string-match-p npm-regexp script))
-    (should (eq (plist-get arguments :sentinel)
-                #'freezeman--install-tools-sentinel)))
+    (should (eq (plist-get arguments :sentinel) #'podman-runner--sentinel)))
   (kill-buffer "*freezeman install tools*"))
+
+(ert-deftest freezeman-tests-install-tools-report ()
+  "The end of the install says if the language servers are installed."
+  (let ((messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest _args)
+                 (push format-string messages))))
+      (freezeman--on-install-tools-event nil '(:stderr "x"))
+      (freezeman--on-install-tools-event nil '(:ended 0))
+      (freezeman--on-install-tools-event nil '(:ended 1))
+      (freezeman--on-install-tools-event nil '(:ended nil)))
+    (setq messages (nreverse messages))
+    (should (= (length messages) 3))
+    (should (string-match-p "installed" (nth 0 messages)))
+    (should (string-match-p "failed" (nth 1 messages)))
+    (should (string-match-p "failed" (nth 2 messages)))))
 
 (ert-deftest freezeman-tests-install-tools-script ()
   "The script picks eslint_d 14 if Node is older than 22."
@@ -858,7 +1013,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (let* ((steps (freezeman-podman-restore "/b/prod.pgsql.gz" t t))
            (words (mapcar (lambda (step)
                             (podman-runner-command-words
-                             (plist-get step :command)))
+                             (podman-runner-step-command step)))
                           steps))
            (compose (freezeman-podman-tests--compose 'dev)))
       (should (= (length steps) 8))
@@ -870,9 +1025,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                      (append compose '("exec" "-T" "db" "pg_isready"
                                        "-h" "127.0.0.1" "-U" "postgres"
                                        "-d" "fms"))))
-      (should (= (plist-get (nth 3 steps) :retry) 60))
-      (should (= (plist-get (nth 3 steps) :retry-delay) 2))
-      (should (equal (plist-get (nth 4 steps) :stdin-file) "/b/prod.pgsql.gz"))
+      (should (= (podman-runner-step-retry (nth 3 steps)) 60))
+      (should (= (podman-runner-step-retry-delay (nth 3 steps)) 2))
+      (should (equal (podman-runner-step-stdin-file (nth 4 steps)) "/b/prod.pgsql.gz"))
       (should (equal (butlast (nth 4 words) 1)
                      (append compose '("exec" "-T" "db" "sh" "-c"))))
       (should (string-match-p "^gunzip -c | grep -vE .* | psql -U postgres"
@@ -887,12 +1042,12 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
   (freezeman-podman-tests--dry
     (should (= (length (freezeman-podman-restore "/b/x.pgsql.gz" nil nil)) 6))
     (let* ((steps (freezeman-podman-restore "/b/x.pgsql.gz" t nil))
-           (last-command (plist-get (car (last steps)) :command))
+           (last-command (podman-runner-step-command (car (last steps))))
            (last-words (podman-runner-command-words last-command)))
       (should (= (length steps) 7))
       (should (string-match-p "migrate" (car (last last-words)))))
     (let* ((steps (freezeman-podman-restore "/b/x.pgsql.gz" nil t))
-           (last-command (plist-get (car (last steps)) :command))
+           (last-command (podman-runner-step-command (car (last steps))))
            (last-words (podman-runner-command-words last-command)))
       (should (= (length steps) 7))
       (should (string-match-p "ALTER ROLE" (car (last last-words)))))))

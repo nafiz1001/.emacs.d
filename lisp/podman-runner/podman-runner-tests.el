@@ -5,6 +5,9 @@
 ;; Run from the root of the Emacs configuration:
 ;;
 ;;   emacs -Q --batch -L lisp/podman-runner -l lisp/podman-runner/podman-runner-tests.el -f ert-run-tests-batch-and-exit
+;;
+;; The Model tests use no buffer and no process.  The Controller tests
+;; run sh, so that they need no podman.
 
 ;;; Code:
 
@@ -58,31 +61,56 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                ((symbol-function 'executable-find) (lambda (_program) "/bin/x")))
        ,@body)))
 
-(defun podman-runner-tests--sh-program (_cmd)
-  "Return \"sh\", the program of each command in `podman-runner-tests--with-sh'."
+;; A command type gives the program podman or podman-compose.  The
+;; process tests run sh, so that they need no podman.  This type gives
+;; the program "sh".
+(cl-defstruct (podman-runner-tests--sh-command
+               (:include podman-runner-command)
+               (:constructor podman-runner-tests--make-sh-command)
+               (:copier nil))
+  "A command that runs sh.")
+
+(cl-defmethod podman-runner-command-program
+  ((_cmd podman-runner-tests--sh-command))
   "sh")
 
-;; A command type gives the program podman or podman-compose.  The
-;; process tests run sh, so that they need no podman.  One stub of
-;; `podman-runner--program' gives the words, the headline and the program
-;; check.  The stub covers the whole body, because the sentinels run
-;; while the test waits for the process.
-(defmacro podman-runner-tests--with-sh (&rest body)
-  "Run BODY where the program of each command is sh."
-  (declare (indent 0))
-  `(cl-letf (((symbol-function 'podman-runner--program)
-              #'podman-runner-tests--sh-program))
-     ,@body))
+(cl-defmethod podman-runner-command-file-args
+  ((_cmd podman-runner-tests--sh-command))
+  nil)
 
-(defun podman-runner-tests--sh-command (workdir &rest args)
-  "Return a command that runs \"sh ARGS\" in WORKDIR.
-Use it in `podman-runner-tests--with-sh'."
-  (podman-runner--make-podman-command :args args :workdir workdir))
+(defun podman-runner-tests--sh (workdir &rest args)
+  "Return a command that runs \"sh ARGS\" in WORKDIR."
+  (podman-runner-tests--make-sh-command :args args :workdir workdir))
 
 (defun podman-runner-tests--stack (&optional workdir)
   "Return a stack in WORKDIR (default /srv/freezeman/) with one file."
   (podman-runner-stack :workdir (or workdir "/srv/freezeman/")
                        :files '("c.yaml") :project "freezeman"))
+
+(defvar podman-runner-tests--recorded nil
+  "Events that `podman-runner-tests--record' got, newest first.")
+
+(defun podman-runner-tests--record (_object event)
+  "Subscriber that saves EVENT in `podman-runner-tests--recorded'."
+  (push event podman-runner-tests--recorded))
+
+(defun podman-runner-tests--recorded-events ()
+  "Return the saved events, oldest first."
+  (reverse podman-runner-tests--recorded))
+
+(defun podman-runner-tests--event-names ()
+  "Return the first element of each saved event, oldest first."
+  (mapcar #'car (podman-runner-tests--recorded-events)))
+
+(defun podman-runner-tests--entry-kinds ()
+  "Return the kinds of the saved `:entry' events, oldest first."
+  (let ((kinds nil))
+    (dolist (event (podman-runner-tests--recorded-events))
+      (when (eq (car event) :entry)
+        (push (podman-runner-entry-kind (nth 1 event)) kinds)))
+    (nreverse kinds)))
+
+;;;; Model: commands
 
 (ert-deftest podman-runner-tests-command-words ()
   "Words and strings are made from the parts of a command."
@@ -105,6 +133,33 @@ Use it in `podman-runner-tests--with-sh'."
                    "podman volume rm x"))
     (should (equal (podman-runner-subcommand compose) "exec db"))
     (should (equal (podman-runner-subcommand volume) "volume rm"))))
+
+(ert-deftest podman-runner-tests-generics ()
+  "Each command type gives its program and its file arguments."
+  (let ((compose (podman-runner--make-compose-command
+                  :files '("/a.yaml" "/b.yaml") :args '("up") :workdir "/x/"))
+        (podman (podman-runner--make-podman-command
+                 :args '("ps") :workdir "/x/"))
+        (sh (podman-runner-tests--sh "/x/" "-c" "true")))
+    (should (equal (podman-runner-command-program compose) "podman-compose"))
+    (should (equal (podman-runner-command-program podman) "podman"))
+    (should (equal (podman-runner-command-program sh) "sh"))
+    (should (equal (podman-runner-command-file-args compose)
+                   '("-f" "/a.yaml" "-f" "/b.yaml")))
+    (should-not (podman-runner-command-file-args podman))
+    (should (equal (podman-runner-command-words sh) '("sh" "-c" "true")))))
+
+(ert-deftest podman-runner-tests-subcommand-options ()
+  "The subcommand stops at the first option, and has at most two words."
+  (let ((cmd (podman-runner--make-podman-command
+              :args '("ps" "-a" "--format" "x") :workdir "/x/"))
+        (long (podman-runner--make-podman-command
+               :args '("a" "b" "c") :workdir "/x/"))
+        (none (podman-runner--make-podman-command
+               :args '("-v") :workdir "/x/")))
+    (should (equal (podman-runner-subcommand cmd) "ps"))
+    (should (equal (podman-runner-subcommand long) "a b"))
+    (should (equal (podman-runner-subcommand none) ""))))
 
 (ert-deftest podman-runner-tests-stack-files ()
   "A relative file is relative to the working directory."
@@ -154,6 +209,78 @@ Use it in `podman-runner-tests--with-sh'."
                                         :command '("eslint_d")))
                    (append head '("-T" "--workdir" "/app" "dev" "eslint_d"))))))
 
+(ert-deftest podman-runner-tests-lookup-commands ()
+  "The lookup builders make the commands that the lookups run."
+  (let ((stack (podman-runner-stack :workdir "/srv/x/" :files '("c.yaml")
+                                    :project "proj")))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-containers-command stack))
+                   '("podman" "ps" "--format" "{{.Names}}" "--filter"
+                     "label=io.podman.compose.project=proj")))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-containers-command stack :all t))
+                   '("podman" "ps" "-a" "--format" "{{.Names}}" "--filter"
+                     "label=io.podman.compose.project=proj")))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-service-container-command stack "dev"))
+                   '("podman" "ps" "--format" "{{.Names}}"
+                     "--filter" "label=io.podman.compose.project=proj"
+                     "--filter" "label=com.docker.compose.service=dev")))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-state-command stack))
+                   '("podman-compose" "-f" "/srv/x/c.yaml" "ps" "--format"
+                     "{{.State}},{{.Labels}},")))
+    (should (equal (podman-runner-command-words
+                    (podman-runner-up-command stack))
+                   '("podman-compose" "-f" "/srv/x/c.yaml" "up" "-d"
+                     "--no-recreate")))
+    (should-error (podman-runner-containers-command
+                   (podman-runner-stack :workdir "/srv/x/"))
+                  :type 'wrong-type-argument)))
+
+(ert-deftest podman-runner-tests-parse-names ()
+  "One name for each non-empty line."
+  (should (equal (podman-runner-parse-names "a\n\nb\n") '("a" "b")))
+  (should-not (podman-runner-parse-names "")))
+
+(ert-deftest podman-runner-tests-service-running-p ()
+  "A running container with the label of the service, as a whole field."
+  (dolist (case '(("running,a=1,com.docker.compose.service=web,b=2,\n" . t)
+                  ("running,com.docker.compose.service=web,\n" . t)
+                  ("exited,com.docker.compose.service=web,\n" . nil)
+                  ("running,com.docker.compose.service=webx,\n" . nil)
+                  ("running,xcom.docker.compose.service=web,\n" . nil)
+                  ("running,a=1,com.docker.compose.service=web\n" . nil)
+                  ("exited,a=1,\nrunning,com.docker.compose.service=web,\n"
+                   . t)
+                  ("running,a=1,\n" . nil)
+                  ("" . nil)))
+    (should (eq (podman-runner-service-running-p (car case) "web")
+                (cdr case)))))
+
+(ert-deftest podman-runner-tests-tramp-directory ()
+  (should (equal (podman-runner--tramp-directory "proj_dev_1" "/srv/x/")
+                 "/podman:proj_dev_1:/srv/x/")))
+
+(ert-deftest podman-runner-tests-step-and-result ()
+  "A step needs a command.  A result is ok if its status is 0."
+  (let* ((stack (podman-runner-tests--stack))
+         (command (podman-runner-podman stack "images"))
+         (step (podman-runner-step :command command :stdin-file "f"
+                                   :retry 3 :retry-delay 2)))
+    (should (eq (podman-runner-step-command step) command))
+    (should (equal (podman-runner-step-stdin-file step) "f"))
+    (should (= (podman-runner-step-retry step) 3))
+    (should (= (podman-runner-step-retry-delay step) 2))
+    (should-error (podman-runner-step :command stack)
+                  :type 'wrong-type-argument))
+  (should (podman-runner-result-ok-p
+           (podman-runner--make-result :status 0)))
+  (should-not (podman-runner-result-ok-p
+               (podman-runner--make-result :status 1)))
+  (should-not (podman-runner-result-ok-p
+               (podman-runner--make-result :status nil))))
+
 (ert-deftest podman-runner-tests-wrong-type ()
   "A function that needs a stack or a command rejects another argument."
   (let ((stack (podman-runner-tests--stack))
@@ -174,9 +301,268 @@ Use it in `podman-runner-tests--with-sh'."
                   :type 'wrong-type-argument)
     (should-error (podman-runner-service-container command "web")
                   :type 'wrong-type-argument)
-    (should-error (podman-runner-run-steps (list (list :command stack))
+    (should-error (podman-runner-run-steps (list stack)
                                            :buffer "x" :label "Test")
+                  :type 'wrong-type-argument)
+    (should-error (podman-runner-run-steps
+                   (list (list :command command)) :buffer "x" :label "Test")
                   :type 'wrong-type-argument)))
+
+;;;; Model: entries
+
+(ert-deftest podman-runner-tests-sync-entries ()
+  "The sync entry comes first.  An empty standard error makes no entry."
+  (let* ((stack (podman-runner-tests--stack))
+         (command (podman-runner-podman stack "ps"))
+         (entries (podman-runner--sync-entries command 0 "out\n" "bad\n"))
+         (plain (podman-runner--sync-entries command 3 "" "")))
+    (should (= (length entries) 2))
+    (should (equal (podman-runner-entry-kind (nth 0 entries)) "sync"))
+    (should (equal (podman-runner-entry-headline (nth 0 entries))
+                   "podman ps (exit 0)"))
+    (should (equal (podman-runner-entry-body (nth 0 entries)) "out\n"))
+    (should (equal (podman-runner-entry-kind (nth 1 entries)) "stderr"))
+    (should (equal (podman-runner-entry-headline (nth 1 entries))
+                   "podman ps"))
+    (should (equal (podman-runner-entry-body (nth 1 entries)) "bad\n"))
+    (should (= (length plain) 1))
+    (should (equal (podman-runner-entry-headline (car plain))
+                   "podman ps (exit 3)"))))
+
+(ert-deftest podman-runner-tests-start-and-dry-run-entries ()
+  (let* ((stack (podman-runner-tests--stack))
+         (command (podman-runner-podman stack "images"))
+         (start (podman-runner--start-entry command "*out*" "(dev)"))
+         (bare (podman-runner--start-entry command "*out*" nil))
+         (dry (podman-runner--dry-run-entry command " (dev) "))
+         (live-start (podman-runner--live-start-entry command))
+         (live-end (podman-runner--live-end-entry command 1)))
+    (should (equal (podman-runner-entry-kind start) "start"))
+    (should (equal (podman-runner-entry-headline start)
+                   "(dev) /srv/freezeman/"))
+    (should (equal (podman-runner-entry-body start)
+                   "podman images\nOutput in *out*\n"))
+    (should (equal (podman-runner-entry-headline bare) "/srv/freezeman/"))
+    (should (equal (podman-runner-entry-kind dry) "dry run"))
+    (should (equal (podman-runner-entry-headline dry) "(dev)"))
+    (should (equal (podman-runner-entry-body dry) "podman images"))
+    (should (equal (podman-runner-entry-kind live-start) "start"))
+    (should (equal (podman-runner-entry-headline live-start)
+                   "podman images"))
+    (should-not (podman-runner-entry-body live-start))
+    (should (equal (podman-runner-entry-kind live-end) "sync"))
+    (should (equal (podman-runner-entry-headline live-end)
+                   "podman images (exit 1)"))))
+
+;;;; Model: runs
+
+(defun podman-runner-tests--subscriber-a (_object _event)
+  "Subscriber that saves the symbol a."
+  (push 'a podman-runner-tests--recorded))
+
+(defun podman-runner-tests--subscriber-b (_object _event)
+  "Subscriber that saves the symbol b."
+  (push 'b podman-runner-tests--recorded))
+
+(ert-deftest podman-runner-tests-subscribe-order ()
+  "A run calls its subscribers in the order of their subscription."
+  (let* ((stack (podman-runner-tests--stack))
+         (command (podman-runner-podman stack "images"))
+         (run (podman-runner-run :command command))
+         (podman-runner-tests--recorded nil))
+    (podman-runner-subscribe run #'podman-runner-tests--subscriber-a)
+    (podman-runner-subscribe run #'podman-runner-tests--subscriber-b)
+    (podman-runner-run-handle run '(:stderr "x"))
+    ;; Two events, each to two subscribers.
+    (should (equal (reverse podman-runner-tests--recorded)
+                   '(a b a b)))))
+
+(defun podman-runner-tests--run-with-recorder (&optional quiet)
+  "Return a new run of a podman command that saves its events.
+If QUIET is non-nil, the run is quiet."
+  (let* ((stack (podman-runner-tests--stack))
+         (command (podman-runner-podman stack "images"))
+         (run (podman-runner-run :command command :quiet quiet)))
+    (setq podman-runner-tests--recorded nil)
+    (podman-runner-subscribe run #'podman-runner-tests--record)
+    run))
+
+(ert-deftest podman-runner-tests-run-stderr ()
+  "The standard error adds up in the run, and each piece is an entry."
+  (let ((run (podman-runner-tests--run-with-recorder t)))
+    (podman-runner-run-handle run '(:stderr "a\n"))
+    (podman-runner-run-handle run '(:stderr "b\n"))
+    (should (equal (podman-runner-run-stderr run) "a\nb\n"))
+    (should (equal (podman-runner-tests--event-names)
+                   '(:entry :stderr :entry :stderr)))
+    (let ((entry (nth 1 (nth 0 (podman-runner-tests--recorded-events)))))
+      (should (equal (podman-runner-entry-kind entry) "stderr"))
+      (should (equal (podman-runner-entry-headline entry) "podman images"))
+      (should (equal (podman-runner-entry-body entry) "a\n")))))
+
+(ert-deftest podman-runner-tests-run-ended ()
+  "A run that is not quiet logs its end, adds a status line and ends last."
+  (let ((run (podman-runner-tests--run-with-recorder)))
+    (podman-runner-run-handle run '(:ended nil 0))
+    (should (equal (podman-runner-tests--event-names)
+                   '(:entry :status-line :ended)))
+    (should (equal (podman-runner-tests--entry-kinds) '("exit 0")))
+    (should (equal (nth 1 (nth 1 (podman-runner-tests--recorded-events)))
+                   "\nProcess finished: podman images [exit 0]\n"))
+    (should (equal (nth 2 (podman-runner-tests--recorded-events))
+                   '(:ended 0)))
+    (should (eq (podman-runner-run-state run) :exited))
+    (should (eql (podman-runner-run-code run) 0))))
+
+(ert-deftest podman-runner-tests-run-ended-quiet ()
+  "A quiet run logs only an exit status other than 0 and 1."
+  (pcase-dolist (`(,code . ,names) '((0 . (:ended))
+                                     (1 . (:ended))
+                                     (2 . (:entry :ended))))
+    (let ((run (podman-runner-tests--run-with-recorder t)))
+      (podman-runner-run-handle run (list :ended nil code))
+      (should (equal (podman-runner-tests--event-names) names))
+      (should (equal (car (last (podman-runner-tests--recorded-events)))
+                     (list :ended code))))))
+
+(ert-deftest podman-runner-tests-run-signaled ()
+  "A signal gives the status nil.  A quiet run does not log it."
+  (let ((run (podman-runner-tests--run-with-recorder t)))
+    (podman-runner-run-handle run '(:ended t 15))
+    (should (equal (podman-runner-tests--event-names) '(:ended)))
+    (should (equal (car (podman-runner-tests--recorded-events))
+                   '(:ended nil)))
+    (should (eq (podman-runner-run-state run) :signaled))
+    (should (eql (podman-runner-run-code run) 15)))
+  (let ((run (podman-runner-tests--run-with-recorder)))
+    (podman-runner-run-handle run '(:ended t 15))
+    (should (equal (podman-runner-tests--entry-kinds) '("signal 15")))
+    (should (equal (podman-runner-tests--event-names)
+                   '(:entry :status-line :ended)))))
+
+(ert-deftest podman-runner-tests-run-ended-once ()
+  "A second end event changes nothing."
+  (let ((run (podman-runner-tests--run-with-recorder t)))
+    (podman-runner-run-handle run '(:ended nil 0))
+    (podman-runner-run-handle run '(:ended nil 5))
+    (should (equal (podman-runner-tests--event-names) '(:ended)))
+    (should (eql (podman-runner-run-code run) 0))))
+
+;;;; Model: chains
+
+(defvar podman-runner-tests--statuses nil
+  "Exit statuses that `podman-runner-tests--instant-runner' gives, in order.")
+
+(defvar podman-runner-tests--delays nil
+  "Delays that `podman-runner-tests--instant-runner' got, newest first.")
+
+(defun podman-runner-tests--instant-runner (chain _step delay)
+  "Runner of a chain that ends the step at once with the next status."
+  (push delay podman-runner-tests--delays)
+  (let ((status (pop podman-runner-tests--statuses)))
+    (podman-runner-chain-handle chain (list :exited status))))
+
+(defun podman-runner-tests--chain (steps)
+  "Return a chain of STEPS with the instant runner and a recording subscriber."
+  (let ((chain (podman-runner-chain
+                :steps steps :label "Test"
+                :runner #'podman-runner-tests--instant-runner)))
+    (setq podman-runner-tests--recorded nil
+          podman-runner-tests--delays nil)
+    (podman-runner-subscribe chain #'podman-runner-tests--record)
+    chain))
+
+(defun podman-runner-tests--steps (count &rest keys)
+  "Return COUNT steps of podman commands.  KEYS are for the last step."
+  (let ((stack (podman-runner-tests--stack))
+        (steps nil))
+    (dotimes (index count)
+      (let ((command (podman-runner-podman stack "step"
+                                           (number-to-string index))))
+        (push (if (= index (1- count))
+                  (apply #'podman-runner-step :command command keys)
+                (podman-runner-step :command command))
+              steps)))
+    (nreverse steps)))
+
+(defun podman-runner-tests--step-kinds ()
+  "Return the kinds of the saved `:step' events, oldest first."
+  (let ((kinds nil))
+    (dolist (event (podman-runner-tests--recorded-events))
+      (when (eq (car event) :step)
+        (push (nth 1 event) kinds)))
+    (nreverse kinds)))
+
+(ert-deftest podman-runner-tests-chain-passes ()
+  "All steps pass: one :step for each, then :done."
+  (let* ((chain (podman-runner-tests--chain (podman-runner-tests--steps 3)))
+         (podman-runner-tests--statuses '(0 0 0)))
+    (podman-runner-chain-start chain)
+    (should (equal (podman-runner-tests--step-kinds)
+                   '("step 1/3" "step 2/3" "step 3/3")))
+    (should (equal (car (last (podman-runner-tests--recorded-events)))
+                   '(:done "Test")))
+    (should (eq (podman-runner-chain-state chain) :done))
+    (should (equal podman-runner-tests--delays '(0 0 0)))
+    (let ((first (nth 0 (podman-runner-tests--recorded-events))))
+      (should (equal (nth 2 first) "podman step 0"))
+      (should (equal (nth 3 first) "podman step 0\n")))))
+
+(ert-deftest podman-runner-tests-chain-retry-then-pass ()
+  "A step with :retry runs again, after :retry-delay, until it passes."
+  (let* ((steps (podman-runner-tests--steps 1 :retry 3 :retry-delay 2))
+         (chain (podman-runner-tests--chain steps))
+         (podman-runner-tests--statuses '(1 1 0)))
+    (podman-runner-chain-start chain)
+    (should (equal (podman-runner-tests--step-kinds)
+                   '("step 1/1" "retry 2/3" "retry 3/3")))
+    (should (equal (reverse podman-runner-tests--delays) '(0 2 2)))
+    (should (eq (podman-runner-chain-state chain) :done))))
+
+(ert-deftest podman-runner-tests-chain-retry-limit ()
+  "The chain fails if the last try fails."
+  (let* ((steps (podman-runner-tests--steps 1 :retry 2))
+         (chain (podman-runner-tests--chain steps))
+         (podman-runner-tests--statuses '(1 1)))
+    (podman-runner-chain-start chain)
+    (should (equal (podman-runner-tests--step-kinds)
+                   '("step 1/1" "retry 2/2")))
+    (should (equal (reverse podman-runner-tests--delays) '(0 0)))
+    (should (equal (podman-runner-tests--entry-kinds) '("steps failed")))
+    (should (equal (car (last (podman-runner-tests--recorded-events)))
+                   '(:failed "Test" 1 1)))
+    (should (eq (podman-runner-chain-state chain) :failed))))
+
+(ert-deftest podman-runner-tests-chain-step-fails ()
+  "A step with no :retry that fails stops the chain."
+  (let* ((chain (podman-runner-tests--chain (podman-runner-tests--steps 3)))
+         (podman-runner-tests--statuses '(0 3 0)))
+    (podman-runner-chain-start chain)
+    (should (equal (podman-runner-tests--step-kinds)
+                   '("step 1/3" "step 2/3")))
+    (let ((entry (nth 1 (nth 2 (podman-runner-tests--recorded-events)))))
+      (should (equal (podman-runner-entry-kind entry) "steps failed"))
+      (should (equal (podman-runner-entry-headline entry) "step 2/3")))
+    (should (equal (car (last (podman-runner-tests--recorded-events)))
+                   '(:failed "Test" 2 3)))
+    (should (equal podman-runner-tests--statuses '(0)))
+    (should (eq (podman-runner-chain-state chain) :failed))))
+
+(ert-deftest podman-runner-tests-chain-signal ()
+  "A step that a signal ended has the status nil and fails."
+  (let* ((chain (podman-runner-tests--chain (podman-runner-tests--steps 2)))
+         (podman-runner-tests--statuses '(nil)))
+    (podman-runner-chain-start chain)
+    (should (eq (podman-runner-chain-state chain) :failed))
+    (should (equal (podman-runner-tests--step-kinds) '("step 1/2")))))
+
+(ert-deftest podman-runner-tests-chain-needs-steps ()
+  (should-error (podman-runner-chain :steps nil :label "x")
+                :type 'wrong-type-argument)
+  (should-error (podman-runner-chain :steps '(a) :label "x")
+                :type 'wrong-type-argument))
+
+;;;; Controller: synchronous lookups
 
 (ert-deftest podman-runner-tests-sync-stderr ()
   "A lookup logs its standard error and deletes the temporary file."
@@ -201,6 +587,19 @@ Use it in `podman-runner-tests--with-sh'."
         (podman-runner-project-containers (podman-runner-tests--stack))
         (let ((events (podman-runner-tests--events-text "freezeman")))
           (should-not (string-match-p "\\[stderr\\]" events)))))))
+
+(ert-deftest podman-runner-tests-sync-result ()
+  "The result has the status, the output and the standard error."
+  (podman-runner-tests--with-events
+    (let ((calls (cons nil nil))
+          (command (podman-runner-podman (podman-runner-tests--stack) "ps")))
+      (podman-runner-tests--with-ps '("a") "warn\n" calls
+        (let ((result (podman-runner-run-sync command)))
+          (should (podman-runner-result-p result))
+          (should (eql (podman-runner-result-status result) 0))
+          (should (equal (podman-runner-result-output result) "a\n"))
+          (should (equal (podman-runner-result-stderr result) "warn\n"))
+          (should (podman-runner-result-ok-p result)))))))
 
 (ert-deftest podman-runner-tests-project-containers-all ()
   "ALL adds -a, and the label has the project."
@@ -317,6 +716,8 @@ Use it in `podman-runner-tests--with-sh'."
                            "\\[sync\\] [0-9:.]+ .* up -d --no-recreate (exit 0)$")
                    text)))))))
 
+;;;; View and Controller: the events buffer
+
 (ert-deftest podman-runner-tests-events-entry-format ()
   "Two dry runs make two entries with the quoted commands."
   (podman-runner-tests--with-events
@@ -353,118 +754,120 @@ Use it in `podman-runner-tests--with-sh'."
       (should (derived-mode-p 'podman-runner-events-mode))
       (should buffer-read-only))))
 
-(ert-deftest podman-runner-tests-stderr-filter ()
-  "The filter logs the standard error and shows it in the command buffer."
+(ert-deftest podman-runner-tests-log-entry ()
+  "A caller adds its own entry with `podman-runner-log'."
   (podman-runner-tests--with-events
-    (let* ((command-buffer (generate-new-buffer " *pr-test-command*"))
-           (target (make-pipe-process :name "pr-test-target"
-                                      :buffer command-buffer :noquery t))
-           (stderr (make-pipe-process :name "pr-test-stderr" :noquery t)))
-      (unwind-protect
-          (progn
-            (with-current-buffer command-buffer
-              (comint-mode)
-              (set-marker (process-mark target) (point-max)))
-            (let* ((stack (podman-runner-tests--stack))
-                   (command (podman-runner-compose stack "up" "-d" "x")))
-              (process-put stderr 'podman-runner-command command))
-            (process-put stderr 'podman-runner-target target)
-            (podman-runner--stderr-filter stderr "no such service: x\n")
-            (let ((events (podman-runner-tests--events-text "freezeman"))
-                  (shown (with-current-buffer command-buffer (buffer-string))))
-              (should (string-match-p
-                       "^\\[stderr\\] [0-9:.]+ podman-compose up -d x\nno such service: x\n"
-                       events))
-              (should (string-match-p "no such service: x" shown))))
-        (delete-process stderr)
-        (delete-process target)
-        (kill-buffer command-buffer)))))
+    (let ((stack (podman-runner-stack :workdir "/srv/a/")))
+      (podman-runner-log stack :kind "psql" :headline "(db)" :body "line")
+      (let ((text (podman-runner-tests--events-text "a")))
+        (should (string-match-p "\\`\\[psql\\] [0-9:.]+ (db)\nline\n\\'"
+                                text))))))
 
-(ert-deftest podman-runner-tests-stderr-buffer ()
-  "With a stderr buffer, the filter adds the text there and not to the command buffer."
+;;;; Controller: processes
+
+(defun podman-runner-tests--wait-ended ()
+  "Wait until the saved events have an `:ended' event."
+  (with-timeout (30 (error "The process did not end"))
+    (while (not (assq :ended podman-runner-tests--recorded))
+      (accept-process-output nil 0.1))))
+
+(defun podman-runner-tests--comint-buffer ()
+  "Return a new buffer in `comint-mode', like the buffer of a command."
+  (let ((buffer (generate-new-buffer " *pr-test-output*")))
+    (with-current-buffer buffer
+      (comint-mode))
+    buffer))
+
+(defmacro podman-runner-tests--with-sh-run (spec &rest body)
+  "Run sh in a temporary directory, wait for its end, and run BODY.
+SPEC is (RUN BUFFER WORKDIR SCRIPT KEYS...).  BODY has RUN, the output
+BUFFER and the WORKDIR bound.  The macro cleans up."
+  (declare (indent 1))
+  (let ((script (nth 3 spec))
+        (keys (nthcdr 4 spec)))
+    `(let* ((,(nth 1 spec) (podman-runner-tests--comint-buffer))
+            (,(nth 2 spec) (file-name-as-directory
+                            (make-temp-file "pr-run-" t)))
+            (command (podman-runner-tests--sh ,(nth 2 spec) "-c" ,script))
+            (podman-runner-tests--recorded nil)
+            (,(nth 0 spec) (podman-runner-run-process
+                            command :buffer ,(nth 1 spec) :type 'pipe
+                            ,@keys)))
+       (podman-runner-subscribe ,(nth 0 spec) #'podman-runner-tests--record)
+       (unwind-protect
+           (progn
+             (podman-runner-tests--wait-ended)
+             ,@body)
+         (kill-buffer ,(nth 1 spec))
+         (delete-directory ,(nth 2 spec) t)))))
+
+(ert-deftest podman-runner-tests-run-process-ended ()
+  "A subscriber gets the exit status, and the run has its process."
+  (skip-unless (executable-find "sh"))
   (podman-runner-tests--with-events
-    (let* ((stderr-buffer (generate-new-buffer " *pr-test-stderr*"))
-           (command-buffer (generate-new-buffer " *pr-test-command*"))
-           (target (make-pipe-process :name "pr-test-target"
-                                      :buffer command-buffer :noquery t))
-           (stderr (make-pipe-process :name "pr-test-stderr" :noquery t)))
-      (unwind-protect
-          (progn
-            (let ((command (podman-runner--make-podman-command
-                            :args '("logs") :workdir "/srv/freezeman/")))
-              (process-put stderr 'podman-runner-command command))
-            (process-put stderr 'podman-runner-target target)
-            (process-put stderr 'podman-runner-stderr-buffer stderr-buffer)
-            (podman-runner--stderr-filter stderr "bad config\n")
-            (should (equal (with-current-buffer stderr-buffer (buffer-string))
-                           "bad config\n"))
-            (should (string-empty-p
-                     (with-current-buffer command-buffer (buffer-string))))
-            (let ((events (podman-runner-tests--events-text "freezeman")))
-              (should (string-match-p "^\\[stderr\\] [0-9:.]+ podman logs\nbad config\n"
-                                      events))))
-        (delete-process stderr)
-        (delete-process target)
-        (kill-buffer stderr-buffer)
-        (kill-buffer command-buffer)))))
+    (podman-runner-tests--with-sh-run (run buffer workdir "exit 3")
+      (should (podman-runner-run-p run))
+      (should (processp (podman-runner-run-process-of run)))
+      (should (equal (car podman-runner-tests--recorded) '(:ended 3)))
+      (should (eql (podman-runner-run-code run) 3)))))
 
 (ert-deftest podman-runner-tests-finish-quiet ()
   "A quiet process gets no status line in its buffer."
   (skip-unless (executable-find "sh"))
-  (podman-runner-tests--with-events
-    (podman-runner-tests--with-sh
-      (dolist (quiet '(t nil))
-        (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
-               ;; The process starts in the directory of the command.
-               (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
-               (command (podman-runner-tests--sh-command
-                         workdir "-c" "exit 0"))
-               (process (podman-runner-run-process
-                         command :buffer buffer
-                         :type 'pipe :filter nil :quiet quiet
-                         ;; Without a sentinel, Emacs adds its own line.
-                         :sentinel #'ignore)))
-          (unwind-protect
-              (progn
-                (while (process-live-p process)
-                  (accept-process-output process 0.1))
-                (should (eql (podman-runner-finish process) 0))
-                (with-current-buffer buffer
-                  (if quiet
-                      (should (string-empty-p (buffer-string)))
-                    (should (string-match-p "Process finished"
-                                            (buffer-string))))))
-            (kill-buffer buffer)
-            (delete-directory workdir t)))))))
+  (dolist (quiet '(t nil))
+    (podman-runner-tests--with-events
+      (podman-runner-tests--with-sh-run (run buffer workdir "exit 0"
+                                             :quiet quiet)
+        (should (equal (car podman-runner-tests--recorded) '(:ended 0)))
+        (with-current-buffer buffer
+          (if quiet
+              (should (string-empty-p (buffer-string)))
+            (should (string-match-p "Process finished"
+                                    (buffer-string)))))))))
 
 (ert-deftest podman-runner-tests-finish-quiet-log ()
   "A quiet process is logged only if it exits with a status other than 0 or 1."
   (skip-unless (executable-find "sh"))
   (pcase-dolist (`(,code . ,logged) '((0 . nil) (1 . nil) (2 . t)))
     (podman-runner-tests--with-events
-      (podman-runner-tests--with-sh
-        (let* ((buffer (generate-new-buffer " *pr-test-finish*"))
-               (script (format "exit %d" code))
-               (workdir (file-name-as-directory (make-temp-file "pr-finish-" t)))
-               (name (file-name-nondirectory (directory-file-name workdir)))
-               (command (podman-runner-tests--sh-command workdir "-c" script))
-               (process (podman-runner-run-process
-                         command :buffer buffer
-                         :type 'pipe :filter nil :quiet t :sentinel #'ignore)))
-          (unwind-protect
-              (progn
-                (while (process-live-p process)
-                  (accept-process-output process 0.1))
-                (podman-runner-finish process)
-                ;; With no entry, the events buffer does not exist.
-                (if logged
-                    (let ((events (podman-runner-tests--events-text name))
-                          (entry (format "^\\[exit %d\\] " code)))
-                      (should (string-match-p entry events)))
-                  (should-not (get-buffer
-                               (format "*podman-runner events: %s*" name)))))
-            (kill-buffer buffer)
-            (delete-directory workdir t)))))))
+      (let ((script (format "exit %d" code)))
+        (podman-runner-tests--with-sh-run (run buffer workdir script
+                                               :quiet t)
+          (let ((name (file-name-nondirectory
+                       (directory-file-name workdir))))
+            ;; With no entry, the events buffer does not exist.
+            (if logged
+                (let ((events (podman-runner-tests--events-text name))
+                      (entry (format "^\\[exit %d\\] " code)))
+                  (should (string-match-p entry events)))
+              (should-not (get-buffer
+                           (format "*podman-runner events: %s*" name))))))))))
+
+(ert-deftest podman-runner-tests-stderr-shown ()
+  "The standard error goes to the run, the events buffer and the command buffer."
+  (skip-unless (executable-find "sh"))
+  (podman-runner-tests--with-events
+    (podman-runner-tests--with-sh-run (run buffer workdir
+                                           "echo out; echo oops >&2")
+      (let ((name (file-name-nondirectory (directory-file-name workdir))))
+        (should (equal (podman-runner-run-stderr run) "oops\n"))
+        (should (string-match-p "^\\[stderr\\] [0-9:.]+ sh -c .*\noops\n"
+                                (podman-runner-tests--events-text name)))
+        (with-current-buffer buffer
+          (should (string-match-p "oops" (buffer-string)))
+          (should (string-match-p "out" (buffer-string))))))))
+
+(ert-deftest podman-runner-tests-stderr-raw ()
+  "With `raw' output, the buffer has only the standard output."
+  (skip-unless (executable-find "sh"))
+  (podman-runner-tests--with-events
+    (podman-runner-tests--with-sh-run (run buffer workdir
+                                           "echo out; echo oops >&2; exit 2"
+                                           :output 'raw :quiet t)
+      (should (equal (podman-runner-run-stderr run) "oops\n"))
+      (should (eq (car (car podman-runner-tests--recorded)) :ended))
+      (with-current-buffer buffer
+        (should (equal (buffer-string) "out\n"))))))
 
 (ert-deftest podman-runner-tests-send-chunk ()
   "The backup goes to the process in chunks, then the standard input closes."
@@ -499,43 +902,69 @@ Use it in `podman-runner-tests--with-sh'."
   "The chain stops at the first step that fails and logs it."
   (skip-unless (executable-find "sh"))
   (podman-runner-tests--with-events
-    (podman-runner-tests--with-sh
-      (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
-             (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
-             (first (podman-runner-tests--sh-command root "-c" "echo first"))
-             (failing (podman-runner-tests--sh-command root "-c" "exit 3"))
-             (never (podman-runner-tests--sh-command root "-c" "echo never"))
-             (steps (list (list :command first)
-                          (list :command failing)
-                          (list :command never)))
-             (name "*podman-runner-tests-steps*")
-             (root-name (file-name-nondirectory (directory-file-name root))))
-        (unwind-protect
-            (progn
-              (should (equal (podman-runner-run-steps steps :buffer name
-                                                      :label "Test")
-                             steps))
-              (with-timeout (30 (error "The steps did not stop"))
-                (while (not (let ((buffer (get-buffer
-                                           (format "*podman-runner events: %s*"
-                                                   root-name))))
-                              (and buffer
-                                   (with-current-buffer buffer
-                                     (string-match-p "\\[steps failed\\]"
-                                                     (buffer-string))))))
-                  (accept-process-output nil 0.1)))
-              (let ((events (podman-runner-tests--events-text root-name))
-                    (output (with-current-buffer name (buffer-string))))
-                (should (string-match-p "^\\[step 1/3\\]" events))
-                (should (string-match-p "^\\[step 2/3\\]" events))
-                (should-not (string-match-p "^\\[step 3/3\\]" events))
-                (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
-                                        events))
-                (should (string-match-p "first" output))
-                (should-not (string-match-p "never" output))))
-          (delete-directory root t)
-          (let ((kill-buffer-query-functions nil))
-            (kill-buffer name)))))))
+    (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
+           (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
+           (first (podman-runner-tests--sh root "-c" "echo first"))
+           (failing (podman-runner-tests--sh root "-c" "exit 3"))
+           (never (podman-runner-tests--sh root "-c" "echo never"))
+           (steps (list (podman-runner-step :command first)
+                        (podman-runner-step :command failing)
+                        (podman-runner-step :command never)))
+           (name "*podman-runner-tests-steps*")
+           (root-name (file-name-nondirectory (directory-file-name root))))
+      (unwind-protect
+          (let ((chain (podman-runner-run-steps steps :buffer name
+                                                :label "Test")))
+            (should (podman-runner-chain-p chain))
+            (should (equal (podman-runner-chain-steps chain) steps))
+            (with-timeout (30 (error "The steps did not stop"))
+              (while (not (let ((buffer (get-buffer
+                                         (format "*podman-runner events: %s*"
+                                                 root-name))))
+                            (and buffer
+                                 (with-current-buffer buffer
+                                   (string-match-p "\\[steps failed\\]"
+                                                   (buffer-string))))))
+                (accept-process-output nil 0.1)))
+            (should (eq (podman-runner-chain-state chain) :failed))
+            (let ((events (podman-runner-tests--events-text root-name))
+                  (output (with-current-buffer name (buffer-string))))
+              (should (string-match-p "^\\[step 1/3\\]" events))
+              (should (string-match-p "^\\[step 2/3\\]" events))
+              (should-not (string-match-p "^\\[step 3/3\\]" events))
+              (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
+                                      events))
+              (should (string-match-p "=== step 1/3: sh -c echo\\\\ first ==="
+                                      output))
+              (should (string-match-p "first" output))
+              (should-not (string-match-p "never" output))))
+        (delete-directory root t)
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer name))))))
+
+(ert-deftest podman-runner-tests-run-steps-pass ()
+  "A chain whose steps pass ends in the state :done."
+  (skip-unless (executable-find "sh"))
+  (podman-runner-tests--with-events
+    (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
+           (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
+           (one (podman-runner-tests--sh root "-c" "echo one"))
+           (two (podman-runner-tests--sh root "-c" "echo two"))
+           (steps (list (podman-runner-step :command one)
+                        (podman-runner-step :command two)))
+           (name "*podman-runner-tests-steps-pass*"))
+      (unwind-protect
+          (let ((chain (podman-runner-run-steps steps :buffer name
+                                                :label "Test")))
+            (with-timeout (30 (error "The steps did not end"))
+              (while (not (eq (podman-runner-chain-state chain) :done))
+                (accept-process-output nil 0.1)))
+            (let ((output (with-current-buffer name (buffer-string))))
+              (should (string-match-p "one" output))
+              (should (string-match-p "two" output))))
+        (delete-directory root t)
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer name))))))
 
 (ert-deftest podman-runner-tests-tramp-shell ()
   "The shell runs bash in the directory of the container."
