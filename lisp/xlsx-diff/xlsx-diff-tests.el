@@ -268,16 +268,17 @@ Group the cell changes on AXIS, `row' if nil."
          (order (mapcar (lambda (change)
                           (list (xlsx-diff-change-kind change)
                                 (xlsx-diff-change-key change)))
-                        hidden)))
+                        hidden))
+         (names (xlsx-diff-sheet-names sheet))
+         (name-keys (mapcar #'xlsx-diff-change-key names)))
     (should (= 1 (length (xlsx-diff-sheet-groups sheet))))
     (should (equal '((sheet-state "state")
                      (merge "A1:B1")
                      (merge "D1:E1")
                      (validation "A1")
-                     (validation "B1")
-                     (name "A")
-                     (name "Z"))
-                   order))))
+                     (validation "B1"))
+                   order))
+    (should (equal '("A" "Z") name-keys))))
 
 (ert-deftest xlsx-diff-test-group-sheet-order-and-workbook-names-last ()
   (let* ((old (string-join '("=== Sheet: Gone [state=visible] ==="
@@ -357,6 +358,26 @@ Group the cell changes on AXIS, `row' if nil."
                              "N7 [Index Set]: ∅ → 'a'\n"
                              "** Column AA\n"
                              "AA2: ∅ → 'b'\n")
+                     (buffer-substring-no-properties (point-min) (point-max)))))))
+
+(ert-deftest xlsx-diff-test-view-renders-named-ranges-without-label ()
+  (let* ((old (string-join '("=== Sheet: S [state=visible] ==="
+                             "S name Local: S!$A$1"
+                             "name Global: S!$B$1")
+                           "\n"))
+         (new (string-join '("=== Sheet: S [state=visible] ==="
+                             "S name Local: S!$A$2"
+                             "name Global: S!$B$2")
+                           "\n"))
+         (report (xlsx-diff-tests--report old new)))
+    (with-temp-buffer
+      (xlsx-diff--insert-report report "old.xlsx" "new.xlsx")
+      (should (equal (concat "Old: old.xlsx\nNew: new.xlsx\n\n"
+                             "* Sheet: S\n"
+                             "** Sheet Named Ranges\n"
+                             "Local: S!$A$1 → S!$A$2\n"
+                             "* Workbook Named Ranges\n"
+                             "Global: S!$B$1 → S!$B$2\n")
                      (buffer-substring-no-properties (point-min) (point-max)))))))
 
 (ert-deftest xlsx-diff-test-view-no-changes ()

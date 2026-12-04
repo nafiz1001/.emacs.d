@@ -64,8 +64,9 @@ and one is nil if the item exists on one side only."
   "The changes of one sheet.
 AXIS is `row' or `column'.  GROUPS is a list of (NUMBER . CHANGES) of
 cell changes.  NUMBER is the row or column number on AXIS, and the
-groups are in that order.  HIDDEN is the list of the other changes."
-  name axis groups hidden)
+groups are in that order.  NAMES is the list of changes of named ranges
+of the sheet.  HIDDEN is the list of the other changes."
+  name axis groups names hidden)
 
 (cl-defstruct (xlsx-diff-report (:constructor xlsx-diff-report-create))
   "All changes between two workbooks.
@@ -354,6 +355,10 @@ the order of OLD-ITEMS, then the added items in the order of NEW-ITEMS."
   "Return non-nil if CHANGE is a cell change."
   (eq (xlsx-diff-change-kind change) 'cell))
 
+(defun xlsx-diff--name-change-p (change)
+  "Return non-nil if CHANGE is a change of a named range."
+  (eq (xlsx-diff-change-kind change) 'name))
+
 (defun xlsx-diff--change-position (change)
   "Return the (COLUMN . ROW) of the cell of CHANGE."
   (let ((coordinate (xlsx-diff-change-key change)))
@@ -446,12 +451,15 @@ Group the cell changes on AXIS.  Return nil if CHANGES has no change of
 that sheet."
   (let* ((own (xlsx-diff--changes-of-sheet changes name))
          (cells (cl-remove-if-not #'xlsx-diff--cell-change-p own))
-         (others (cl-remove-if #'xlsx-diff--cell-change-p own))
+         (not-cells (cl-remove-if #'xlsx-diff--cell-change-p own))
+         (name-changes (cl-remove-if-not #'xlsx-diff--name-change-p not-cells))
+         (others (cl-remove-if #'xlsx-diff--name-change-p not-cells))
          (groups (xlsx-diff--group-cells cells axis))
+         (names (xlsx-diff--sort-hidden name-changes))
          (hidden (xlsx-diff--sort-hidden others)))
     (when own
       (xlsx-diff-sheet-create :name name :axis axis :groups groups
-                              :hidden hidden))))
+                              :names names :hidden hidden))))
 
 (defun xlsx-diff-group (changes sheet-order axis)
   "Group CHANGES into an `xlsx-diff-report'.
@@ -547,7 +555,7 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
       (cell (if header (format "%s [%s]" key header) key))
       (merge (format "merged %s" key))
       (validation (format "validation %s" key))
-      (name (format "name %s" key))
+      ;; A named range has no label: its heading says what it is.
       (t key))))
 
 (defun xlsx-diff--side-text (value face)
@@ -598,7 +606,8 @@ A column title has the header of its first change, if there is one."
   (let* ((name (xlsx-diff-sheet-name sheet))
          (title (format "Sheet: %s" name))
          (axis (xlsx-diff-sheet-axis sheet))
-         (hidden (xlsx-diff-sheet-hidden sheet)))
+         (hidden (xlsx-diff-sheet-hidden sheet))
+         (names (xlsx-diff-sheet-names sheet)))
     (xlsx-diff--insert-heading 1 title)
     (dolist (group (xlsx-diff-sheet-groups sheet))
       (let ((group-title (xlsx-diff--group-title axis group)))
@@ -606,7 +615,11 @@ A column title has the header of its first change, if there is one."
         (xlsx-diff--insert-changes (cdr group))))
     (when hidden
       (xlsx-diff--insert-heading 2 "Hidden changes")
-      (xlsx-diff--insert-changes hidden))))
+      (xlsx-diff--insert-changes hidden))
+    ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+    (when names
+      (xlsx-diff--insert-heading 2 "Sheet Named Ranges")
+      (xlsx-diff--insert-changes names))))
 
 (defun xlsx-diff--insert-report (report old-label new-label)
   "Insert REPORT at point, below lines that name OLD-LABEL and NEW-LABEL."
@@ -617,7 +630,7 @@ A column title has the header of its first change, if there is one."
       (dolist (sheet (xlsx-diff-report-sheets report))
         (xlsx-diff--insert-sheet sheet))
       (when names
-        (xlsx-diff--insert-heading 1 "Workbook names")
+        (xlsx-diff--insert-heading 1 "Workbook Named Ranges")
         (xlsx-diff--insert-changes names)))))
 
 ;;;; Controller
@@ -909,7 +922,7 @@ This runs the comparison again.  Point stays on the same change."
 (define-derived-mode xlsx-diff-mode special-mode "XLSX-Diff"
   "Major mode that shows the changes between two Excel workbooks.
 The buffer has outline headings for sheets, rows or columns, hidden
-changes and workbook names.
+changes, sheet named ranges and workbook named ranges.
 
 \\{xlsx-diff-mode-map}"
   (setq-local outline-regexp "\\*+ ")
