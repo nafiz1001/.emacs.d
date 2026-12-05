@@ -410,6 +410,24 @@
   :ensure nil
   :mode ("\\.env\\(?:\\..*\\)?\\'" . bash-ts-mode))
 
+;; Tree-sitter mode for Nix.
+;; The package does not add itself to auto-mode-alist and gives no
+;; grammar source. Eglot finds nil or nixd through the built-in nix-mode
+;; entry, because nix-ts-mode declares nix-mode as an extra parent.
+(use-package nix-ts-mode
+  :ensure t
+  :mode "\\.nix\\'"
+  :preface
+  ;; nix-ts-mode calls only `treesit-ready-p', which does not offer to
+  ;; install a missing grammar. Built-in ts modes call
+  ;; `treesit-ensure-installed', which obeys `treesit-auto-install-grammar'.
+  (defun my/nix-ts-mode-ensure-grammar (&rest _)
+    (treesit-ensure-installed 'nix))
+  :config
+  (add-to-list 'treesit-language-source-alist
+               '(nix "https://github.com/nix-community/tree-sitter-nix"))
+  (advice-add 'nix-ts-mode :before #'my/nix-ts-mode-ensure-grammar))
+
 ;;;; Other
 
 ;; Tree-sitter parsing for major modes.
