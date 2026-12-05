@@ -10,7 +10,7 @@
         (system: f nixpkgs.legacyPackages.${system});
     in {
       devShells = forAllSystems (pkgs: {
-        # lisp/xlsx-diff/xlsx_textconv.py needs openpyxl.  pytest runs
+        # lisp/xlsx-diff/xlsx_diff.py needs openpyxl.  pytest runs
         # its tests.
         default = pkgs.mkShell {
           packages = [

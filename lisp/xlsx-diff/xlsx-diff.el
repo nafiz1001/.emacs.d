@@ -6,18 +6,28 @@
 ;; changes (merged ranges, data validations, named ranges, sheet state).
 ;; The viewer groups the changes by sheet and row, or by sheet and
 ;; column after `o' (`xlsx-diff-toggle-grouping'), and shows the old and
-;; new value side by side.  It draws no grid.
+;; new value side by side.  It draws no grid.  `xlsx-diff-default-axis'
+;; sets the first grouping.  In column grouping, each cell shows the
+;; header text of its column, and a renamed header shows as a change.
 ;;
-;; The Python tool `xlsx_textconv.py' (next to this file) prints one line
-;; for each cell, merge, validation and name.  If `nix' and `direnv'
+;; The Python tool `xlsx_diff.py' (next to this file) prints one JSON
+;; object per line for each item of a workbook.  The `kind' field of an
+;; object selects its type in the Model: `xlsx-diff-make-item' makes one
+;; `xlsx-diff-item' type for each kind.  If `nix' and `direnv'
 ;; exist and the envrc package is installed, the tool runs with
 ;; `python3' in the Nix devshell of this repository (flake.nix and
 ;; .envrc at the top), through `envrc-mode' in a buffer at that
 ;; directory.  So it works from a buffer of any repository.  Run
 ;; `direnv allow' there one time.  Else `uv run' starts it, and the
-;; PEP 723 header of the script gives it openpyxl.  Each line has a
-;; unique key, so the Model compares the two dumps by key and needs no
-;; `diff' program.
+;; PEP 723 header of the script gives it openpyxl.  Each item has a
+;; unique kind, sheet and key, so the Model compares the two dumps by
+;; key and needs no `diff' program.
+;;
+;; To add a kind of item: add a Python class and extractor in the tool,
+;; and here one `cl-defstruct' that includes `xlsx-diff-item', with
+;; methods of `xlsx-diff-make-item', `xlsx-diff-item-kind',
+;; `xlsx-diff-item-value', `xlsx-diff-item-rank' (if it is not last) and
+;; `xlsx-diff-item-label'.
 ;;
 ;; Commands:
 ;;   `xlsx-diff-files'          compare two files.
@@ -29,9 +39,7 @@
 ;;         -f ert-run-tests-batch-and-exit
 ;;
 ;; Known limits: an inserted row or column shows as many changed cells.
-;; With `xlsx-diff-by-column', a renamed header changes the label of
-;; every cell below it, but the Model compares values only, so it does
-;; not report a label change alone.  Formats and styles are not compared.
+;; Formats and styles are not compared.
 
 ;;; Code:
 
@@ -45,20 +53,181 @@
 ;; The Model is pure: it takes strings and structures and returns
 ;; structures.  It uses no buffers, windows or processes.
 
-(cl-defstruct (xlsx-diff-item (:constructor xlsx-diff-item-create))
-  "One line of a workbook dump.
-KIND is `cell', `merge', `validation', `name' or `sheet-state'.
-SHEET is the sheet title, or nil for a workbook-level name.
-KEY is the coordinate, range, sqref or name that identifies the item
-inside its sheet.  HEADER is the column label of a cell, or nil.
-VALUE is the text after the key, or nil for a merge."
-  kind sheet key header value)
+;;;;; Items
+
+(cl-defstruct (xlsx-diff-item (:constructor nil) (:copier nil))
+  "One part of a workbook that the tool prints.
+SHEET is the sheet title, or nil for a workbook-level item.  KEY
+identifies the item inside its sheet.  A type that includes this one adds
+its own fields.  Items of the same type, sheet and key are the same item."
+  sheet key)
+
+(cl-defstruct (xlsx-diff-sheet-state (:include xlsx-diff-item)
+                                     (:constructor xlsx-diff-sheet-state-create)
+                                     (:copier nil))
+  "The visibility of a sheet.  KEY is \"state\".  VALUE is its text."
+  value)
+
+(cl-defstruct (xlsx-diff-cell (:include xlsx-diff-item)
+                              (:constructor xlsx-diff-cell-create)
+                              (:copier nil))
+  "A cell.  KEY is the coordinate.  VALUE is the text of its value.
+HEADER is the header text of its column, or nil."
+  value header)
+
+(cl-defstruct (xlsx-diff-merge (:include xlsx-diff-item)
+                               (:constructor xlsx-diff-merge-create)
+                               (:copier nil))
+  "A merged range.  KEY is the range.  It has no value.")
+
+(cl-defstruct (xlsx-diff-validation (:include xlsx-diff-item)
+                                    (:constructor xlsx-diff-validation-create)
+                                    (:copier nil))
+  "A data validation.  KEY is its sqref.  VALUE describes the rule."
+  value)
+
+(cl-defstruct (xlsx-diff-name (:include xlsx-diff-item)
+                              (:constructor xlsx-diff-name-create)
+                              (:copier nil))
+  "A defined name.  KEY is the name.  VALUE is its target.
+SHEET is nil for a name of the workbook."
+  value)
+
+(cl-defstruct (xlsx-diff-unknown (:include xlsx-diff-item)
+                                 (:constructor xlsx-diff-unknown-create)
+                                 (:copier nil))
+  "An item of a kind that this version of the Model does not know.
+KIND is the kind symbol.  VALUE is the `value' field of the object, or nil."
+  kind value)
+
+(cl-defgeneric xlsx-diff-make-item (kind object)
+  "Return the item of KIND that the plist OBJECT describes.
+KIND is the interned `kind' field of the object.  A kind that has no
+method makes an `xlsx-diff-unknown'.")
+
+(cl-defmethod xlsx-diff-make-item (kind object)
+  (xlsx-diff-unknown-create :sheet (plist-get object :sheet)
+                            :key (plist-get object :key)
+                            :kind kind
+                            :value (plist-get object :value)))
+
+(cl-defmethod xlsx-diff-make-item ((_kind (eql 'sheet-state)) object)
+  (xlsx-diff-sheet-state-create :sheet (plist-get object :sheet)
+                                :key (plist-get object :key)
+                                :value (plist-get object :value)))
+
+(cl-defmethod xlsx-diff-make-item ((_kind (eql 'cell)) object)
+  (xlsx-diff-cell-create :sheet (plist-get object :sheet)
+                         :key (plist-get object :key)
+                         :value (plist-get object :value)
+                         :header (plist-get object :header)))
+
+(cl-defmethod xlsx-diff-make-item ((_kind (eql 'merge)) object)
+  (xlsx-diff-merge-create :sheet (plist-get object :sheet)
+                          :key (plist-get object :key)))
+
+(cl-defmethod xlsx-diff-make-item ((_kind (eql 'validation)) object)
+  (xlsx-diff-validation-create :sheet (plist-get object :sheet)
+                               :key (plist-get object :key)
+                               :value (plist-get object :value)))
+
+(cl-defmethod xlsx-diff-make-item ((_kind (eql 'name)) object)
+  (xlsx-diff-name-create :sheet (plist-get object :sheet)
+                         :key (plist-get object :key)
+                         :value (plist-get object :value)))
+
+(cl-defgeneric xlsx-diff-item-kind (item)
+  "Return the kind symbol of ITEM.")
+
+(cl-defmethod xlsx-diff-item-kind ((item xlsx-diff-item))
+  (error "Item type has no kind: %S" item))
+
+(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-sheet-state)) 'sheet-state)
+(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-cell)) 'cell)
+(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-merge)) 'merge)
+(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-validation)) 'validation)
+(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-name)) 'name)
+(cl-defmethod xlsx-diff-item-kind ((item xlsx-diff-unknown))
+  (xlsx-diff-unknown-kind item))
+
+(cl-defgeneric xlsx-diff-item-value (item)
+  "Return the text that the comparison reads from ITEM, or nil.")
+
+(cl-defmethod xlsx-diff-item-value ((_item xlsx-diff-item))
+  nil)
+
+(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-sheet-state))
+  (xlsx-diff-sheet-state-value item))
+
+(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-cell))
+  (xlsx-diff-cell-value item))
+
+(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-validation))
+  (xlsx-diff-validation-value item))
+
+(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-name))
+  (xlsx-diff-name-value item))
+
+(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-unknown))
+  (xlsx-diff-unknown-value item))
+
+(cl-defgeneric xlsx-diff-item-rank (item)
+  "Return the sort rank of ITEM among the hidden changes of a sheet.
+A lower rank comes first.")
+
+(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-item))
+  3)
+
+(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-sheet-state))
+  0)
+
+(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-merge))
+  1)
+
+(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-validation))
+  2)
+
+(cl-defgeneric xlsx-diff-item-changed-p (old new axis)
+  "Return non-nil if the item NEW differs from OLD, the same item before.
+AXIS is `row' or `column', the grouping of the cell changes.")
+
+(cl-defmethod xlsx-diff-item-changed-p ((old xlsx-diff-item) new _axis)
+  (let ((old-value (xlsx-diff-item-value old))
+        (new-value (xlsx-diff-item-value new)))
+    (not (equal old-value new-value))))
+
+;; A header names the column, so only the column grouping shows its change.
+(cl-defmethod xlsx-diff-item-changed-p ((old xlsx-diff-cell) new axis)
+  (let ((value-changed (cl-call-next-method))
+        (old-header (xlsx-diff-cell-header old))
+        (new-header (xlsx-diff-cell-header new)))
+    (or value-changed
+        (and (eq axis 'column) (not (equal old-header new-header))))))
 
 (cl-defstruct (xlsx-diff-change (:constructor xlsx-diff-change-create))
   "The difference of one item between the old and the new workbook.
-TYPE is `added', `removed' or `changed'.  OLD and NEW are the values,
-and one is nil if the item exists on one side only."
-  type kind sheet key header old new)
+TYPE is `added', `removed' or `changed'.  OLD and NEW are the items, and
+one is nil if the item exists on one side only."
+  type old new)
+
+(defun xlsx-diff-change-item (change)
+  "Return the item of CHANGE: the new one, or the old one if removed."
+  (or (xlsx-diff-change-new change) (xlsx-diff-change-old change)))
+
+(defun xlsx-diff-change-kind (change)
+  "Return the kind symbol of the item of CHANGE."
+  (let ((item (xlsx-diff-change-item change)))
+    (xlsx-diff-item-kind item)))
+
+(defun xlsx-diff-change-sheet (change)
+  "Return the sheet title of the item of CHANGE, or nil."
+  (let ((item (xlsx-diff-change-item change)))
+    (xlsx-diff-item-sheet item)))
+
+(defun xlsx-diff-change-key (change)
+  "Return the key of the item of CHANGE."
+  (let ((item (xlsx-diff-change-item change)))
+    (xlsx-diff-item-key item)))
 
 (cl-defstruct (xlsx-diff-sheet (:constructor xlsx-diff-sheet-create))
   "The changes of one sheet.
@@ -80,21 +249,6 @@ workbook-level names."
 ;; Lisp replaces only these.
 
 ;; Host function: Emacs-only.
-(defun xlsx-diff--string-prefix-p (prefix string)
-  "Return non-nil if STRING starts with PREFIX."
-  (string-prefix-p prefix string))
-
-;; Host function: Emacs-only.
-(defun xlsx-diff--string-suffix-p (suffix string)
-  "Return non-nil if STRING ends with SUFFIX."
-  (string-suffix-p suffix string))
-
-;; Host function: Emacs-only.
-(defun xlsx-diff--string-search (needle string)
-  "Return the index of the first NEEDLE in STRING, or nil."
-  (string-search needle string))
-
-;; Host function: Emacs-only.
 (defun xlsx-diff--parse-integer (string)
   "Return the integer that STRING spells."
   (string-to-number string))
@@ -104,6 +258,14 @@ workbook-level names."
   "Return the non-empty lines of TEXT as a list.
 Both LF and CRLF end a line."
   (split-string text "\r?\n" t))
+
+;; Host function: Emacs-only.
+(defun xlsx-diff--parse-json-object (line)
+  "Parse LINE as a JSON object into a plist, or return nil.
+A JSON null is nil.  Return nil if LINE is not valid JSON."
+  (condition-case nil
+      (json-parse-string line :object-type 'plist :null-object nil)
+    (error nil)))
 
 ;;;;; Coordinates
 
@@ -155,120 +317,39 @@ coordinate."
 
 ;;;;; Parse
 
-(defun xlsx-diff--drop-prefix (text prefix)
-  "Return TEXT without its first (length PREFIX) characters."
-  (let ((width (length prefix)))
-    (cl-subseq text width)))
-
-(defun xlsx-diff--split-at (text separator)
-  "Split TEXT at the first SEPARATOR into (BEFORE . AFTER), or return nil."
-  (let ((index (xlsx-diff--string-search separator text)))
-    (when index
-      (let* ((before (cl-subseq text 0 index))
-             (after-start (+ index (length separator)))
-             (after (cl-subseq text after-start)))
-        (cons before after)))))
-
-(defun xlsx-diff--parse-sheet-header (line)
-  "Parse LINE as `=== Sheet: TITLE [state=STATE] ===' into an item, or nil."
-  (let ((prefix "=== Sheet: ")
-        (suffix "] ==="))
-    (when (and (xlsx-diff--string-prefix-p prefix line)
-               (xlsx-diff--string-suffix-p suffix line))
-      (let* ((inner (xlsx-diff--drop-prefix line prefix))
-             (inner-end (- (length inner) (length suffix)))
-             (body (cl-subseq inner 0 inner-end))
-             (parts (xlsx-diff--split-at body " [state=")))
-        (when parts
-          (let ((title (car parts))
-                (state (cdr parts)))
-            (xlsx-diff-item-create :kind 'sheet-state :sheet title
-                                   :key "state" :value state)))))))
-
-(defun xlsx-diff--parse-cell (line prefix sheet)
-  "Parse LINE, which starts with PREFIX, as a cell of SHEET.
-The forms are `SHEET!A1: value' and `SHEET!N7 [Header]: value'.  Return
-an item, or nil."
-  (let* ((rest (xlsx-diff--drop-prefix line prefix))
-         (end (cl-position-if #'xlsx-diff--coordinate-end-p rest)))
-    (when end
-      (let* ((coordinate (cl-subseq rest 0 end))
-             (after (cl-subseq rest end))
-             (position (xlsx-diff-split-coordinate coordinate))
-             (labelled (xlsx-diff--string-prefix-p " [" after))
-             (plain (xlsx-diff--string-prefix-p ": " after)))
-        (when position
-          (cond
-           (labelled
-            (let* ((labelled-text (xlsx-diff--drop-prefix after " ["))
-                   (parts (xlsx-diff--split-at labelled-text "]: ")))
-              (when parts
-                (let ((header (car parts))
-                      (value (cdr parts)))
-                  (xlsx-diff-item-create :kind 'cell :sheet sheet :key coordinate
-                                         :header header :value value)))))
-           (plain
-            (let ((value (xlsx-diff--drop-prefix after ": ")))
-              (xlsx-diff-item-create :kind 'cell :sheet sheet :key coordinate
-                                     :value value)))))))))
-
-(defun xlsx-diff--coordinate-end-p (char)
-  "Return non-nil if CHAR ends the coordinate in a cell line."
-  (or (eql char ?\s) (eql char ?:)))
-
-(defun xlsx-diff--parse-keyed (line prefix kind sheet)
-  "Parse LINE as `PREFIXKEY: VALUE' into an item of KIND in SHEET, or nil."
-  (let* ((rest (xlsx-diff--drop-prefix line prefix))
-         (parts (xlsx-diff--split-at rest ": ")))
-    (when parts
-      (let ((key (car parts))
-            (value (cdr parts)))
-        (xlsx-diff-item-create :kind kind :sheet sheet :key key :value value)))))
-
-(defun xlsx-diff--parse-sheet-line (line sheet)
-  "Parse LINE as a cell, merge, validation or name of SHEET, or return nil."
-  (let ((cell-prefix (concat sheet "!"))
-        (merge-prefix (concat sheet " merged: "))
-        (validation-prefix (concat sheet " validation "))
-        (name-prefix (concat sheet " name ")))
-    (cond
-     ((xlsx-diff--string-prefix-p cell-prefix line)
-      (xlsx-diff--parse-cell line cell-prefix sheet))
-     ((xlsx-diff--string-prefix-p merge-prefix line)
-      (let ((range (xlsx-diff--drop-prefix line merge-prefix)))
-        (xlsx-diff-item-create :kind 'merge :sheet sheet :key range)))
-     ((xlsx-diff--string-prefix-p validation-prefix line)
-      (xlsx-diff--parse-keyed line validation-prefix 'validation sheet))
-     ((xlsx-diff--string-prefix-p name-prefix line)
-      (xlsx-diff--parse-keyed line name-prefix 'name sheet)))))
-
-(defun xlsx-diff--parse-workbook-name (line)
-  "Parse LINE as `name NAME: REF' of the workbook into an item, or nil."
-  (let ((prefix "name "))
-    (when (xlsx-diff--string-prefix-p prefix line)
-      (xlsx-diff--parse-keyed line prefix 'name nil))))
-
-(defun xlsx-diff--parse-line (line sheet)
-  "Parse LINE of a dump into an item, or return nil.
-SHEET is the title of the sheet that the last header line opened."
-  (or (xlsx-diff--parse-sheet-header line)
-      (and sheet (xlsx-diff--parse-sheet-line line sheet))
-      (xlsx-diff--parse-workbook-name line)))
+(defun xlsx-diff--line-item (line)
+  "Return the item that the JSON Lines text LINE describes, or nil.
+Return nil if LINE is not a JSON object with a string `kind' and a string
+`key'."
+  (let* ((object (xlsx-diff--parse-json-object line))
+         (kind (and (consp object) (plist-get object :kind)))
+         (key (and (consp object) (plist-get object :key))))
+    (when (and (stringp kind) (stringp key))
+      (let ((kind-symbol (intern kind)))
+        (xlsx-diff-make-item kind-symbol object)))))
 
 (defun xlsx-diff-parse-dump (text)
   "Parse the dump TEXT of a workbook into a list of `xlsx-diff-item'.
-The items keep the order of the lines.  Lines of an unknown form are
-dropped."
+TEXT is JSON Lines.  The items keep the order of the lines.  Lines that
+are not valid items are dropped."
   (let ((lines (xlsx-diff--string-lines text))
-        (sheet nil)
         (items nil))
     (dolist (line lines)
-      (let ((item (xlsx-diff--parse-line line sheet)))
+      (let ((item (xlsx-diff--line-item line)))
         (when item
-          (when (eq (xlsx-diff-item-kind item) 'sheet-state)
-            (setq sheet (xlsx-diff-item-sheet item)))
           (setq items (cons item items)))))
     (nreverse items)))
+
+(defun xlsx-diff-read-items (dump-function old-side new-side)
+  "Return (OLD-ITEMS . NEW-ITEMS) for the workbooks OLD-SIDE and NEW-SIDE.
+DUMP-FUNCTION takes one side and returns the JSON Lines dump text of its
+workbook.  It does the I/O, so the Model does not know how the text is
+made."
+  (let* ((old-text (funcall dump-function old-side))
+         (new-text (funcall dump-function new-side))
+         (old-items (xlsx-diff-parse-dump old-text))
+         (new-items (xlsx-diff-parse-dump new-text)))
+    (cons old-items new-items)))
 
 ;;;;; Compare
 
@@ -287,46 +368,32 @@ dropped."
         (puthash id item table)))
     table))
 
-(defun xlsx-diff--make-change (type old new)
-  "Return a change of TYPE between the items OLD and NEW.
-One of OLD and NEW can be nil."
-  (let* ((item (or new old))
-         (kind (xlsx-diff-item-kind item))
-         (sheet (xlsx-diff-item-sheet item))
-         (key (xlsx-diff-item-key item))
-         (new-header (and new (xlsx-diff-item-header new)))
-         (old-header (and old (xlsx-diff-item-header old)))
-         (header (or new-header old-header))
-         (old-value (and old (xlsx-diff-item-value old)))
-         (new-value (and new (xlsx-diff-item-value new))))
-    (xlsx-diff-change-create :type type :kind kind :sheet sheet :key key
-                             :header header :old old-value :new new-value)))
-
-(defun xlsx-diff-compare (old-items new-items)
+(defun xlsx-diff-compare (old-items new-items &optional axis)
   "Return the changes from OLD-ITEMS to NEW-ITEMS as a list of changes.
 Items with the same kind, sheet and key are the same item.  Unchanged
-items do not appear.  The result lists the removed and changed items in
-the order of OLD-ITEMS, then the added items in the order of NEW-ITEMS."
+items do not appear.  AXIS is `row' (the default) or `column'; see
+`xlsx-diff-item-changed-p'.  The result lists the removed and changed
+items in the order of OLD-ITEMS, then the added items in the order of
+NEW-ITEMS."
   (let ((old-table (xlsx-diff--index-items old-items))
         (new-table (xlsx-diff--index-items new-items))
+        (compare-axis (or axis 'row))
         (changes nil))
     (dolist (old old-items)
       (let* ((id (xlsx-diff--item-id old))
-             (new (gethash id new-table))
-             (old-value (xlsx-diff-item-value old))
-             (new-value (and new (xlsx-diff-item-value new))))
+             (new (gethash id new-table)))
         (cond
          ((null new)
-          (let ((change (xlsx-diff--make-change 'removed old nil)))
+          (let ((change (xlsx-diff-change-create :type 'removed :old old)))
             (setq changes (cons change changes))))
-         ((not (equal old-value new-value))
-          (let ((change (xlsx-diff--make-change 'changed old new)))
+         ((xlsx-diff-item-changed-p old new compare-axis)
+          (let ((change (xlsx-diff-change-create :type 'changed :old old :new new)))
             (setq changes (cons change changes)))))))
     (dolist (new new-items)
       (let* ((id (xlsx-diff--item-id new))
              (old (gethash id old-table)))
         (unless old
-          (let ((change (xlsx-diff--make-change 'added nil new)))
+          (let ((change (xlsx-diff-change-create :type 'added :new new)))
             (setq changes (cons change changes))))))
     (nreverse changes)))
 
@@ -386,21 +453,13 @@ Compare the numbers on AXIS first, then the numbers across it."
     (or (< major-a major-b)
         (and (= major-a major-b) (< minor-a minor-b)))))
 
-(defun xlsx-diff--kind-rank (kind)
-  "Return the sort rank of the hidden-change KIND."
-  (cl-case kind
-    (sheet-state 0)
-    (merge 1)
-    (validation 2)
-    (t 3)))
-
 (defun xlsx-diff--hidden-change< (a b)
   "Return non-nil if the hidden change A comes before B.
-Order by kind, then by key."
-  (let* ((kind-a (xlsx-diff-change-kind a))
-         (kind-b (xlsx-diff-change-kind b))
-         (rank-a (xlsx-diff--kind-rank kind-a))
-         (rank-b (xlsx-diff--kind-rank kind-b))
+Order by rank of the item, then by key."
+  (let* ((item-a (xlsx-diff-change-item a))
+         (item-b (xlsx-diff-change-item b))
+         (rank-a (xlsx-diff-item-rank item-a))
+         (rank-b (xlsx-diff-item-rank item-b))
          (key-a (xlsx-diff-change-key a))
          (key-b (xlsx-diff-change-key b)))
     (or (< rank-a rank-b)
@@ -479,7 +538,7 @@ changes do not appear.  The cell changes of a sheet are grouped on AXIS,
   "Compare OLD-ITEMS with NEW-ITEMS and return the `xlsx-diff-report'.
 Group the cell changes of each sheet on AXIS, `row' or `column'."
   (cl-check-type axis (member row column))
-  (let ((changes (xlsx-diff-compare old-items new-items))
+  (let ((changes (xlsx-diff-compare old-items new-items axis))
         (order (xlsx-diff-sheet-order old-items new-items)))
     (xlsx-diff-group changes order axis)))
 
@@ -497,16 +556,14 @@ Group the cell changes of each sheet on AXIS, `row' or `column'."
 (define-error 'xlsx-diff-env-failed
   "The direnv environment of the Nix devshell failed to load")
 
-(defun xlsx-diff-tool-command (env-status script by-column path)
+(defun xlsx-diff-tool-command (env-status script path)
   "Return the argument list that dumps the workbook PATH with SCRIPT.
 ENV-STATUS is the state of the Nix devshell environment: `on' runs
 SCRIPT with `python3' of the devshell, nil or `none' runs it with
 `uv run'.  `denied' signals `xlsx-diff-env-denied' and `error' signals
-`xlsx-diff-env-failed'.  If BY-COLUMN is non-nil, pass `--by-column'."
-  (let* ((option (when by-column (list "--by-column")))
-         (target (list path))
-         (options-and-target (append option target))
-         (script-arguments (cons script options-and-target)))
+`xlsx-diff-env-failed'."
+  (let* ((target (list path))
+         (script-arguments (cons script target)))
     (cl-case env-status
       (on (cons "python3" script-arguments))
       (denied (signal 'xlsx-diff-env-denied nil))
@@ -546,17 +603,39 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
          (heading (propertize line 'face face)))
     (insert heading "\n")))
 
-(defun xlsx-diff--change-label (change)
-  "Return the text that names the item of CHANGE."
-  (let ((kind (xlsx-diff-change-kind change))
-        (key (xlsx-diff-change-key change))
-        (header (xlsx-diff-change-header change)))
-    (cl-case kind
-      (cell (if header (format "%s [%s]" key header) key))
-      (merge (format "merged %s" key))
-      (validation (format "validation %s" key))
-      ;; A named range has no label: its heading says what it is.
-      (t key))))
+(cl-defgeneric xlsx-diff-item-label (item axis &optional previous)
+  "Return the text that names ITEM in a change line.
+AXIS is `row' or `column', the grouping of the report.  PREVIOUS is the
+old version of ITEM, or nil.")
+
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-item) _axis &optional _previous)
+  (xlsx-diff-item-key item))
+
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-cell) axis &optional previous)
+  (let* ((key (xlsx-diff-item-key item))
+         (header (xlsx-diff-cell-header item))
+         (old-header (and previous (xlsx-diff-cell-header previous))))
+    (cond
+     ((not (eq axis 'column)) key)
+     ((and previous (not (equal old-header header)))
+      (format "%s [%s → %s]" key (or old-header "∅") (or header "∅")))
+     (header (format "%s [%s]" key header))
+     (t key))))
+
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-merge) _axis &optional _previous)
+  (format "merged %s" (xlsx-diff-item-key item)))
+
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-validation) _axis &optional _previous)
+  (format "validation %s" (xlsx-diff-item-key item)))
+
+;; A named range has no word: its heading says what it is.
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-name) _axis &optional _previous)
+  (xlsx-diff-item-key item))
+
+(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-unknown) _axis &optional _previous)
+  (let ((kind (xlsx-diff-unknown-kind item))
+        (key (xlsx-diff-item-key item)))
+    (format "%s %s" kind key)))
 
 (defun xlsx-diff--side-text (value face)
   "Return VALUE in FACE, or a dim mark if VALUE is nil."
@@ -564,27 +643,33 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
       (propertize value 'face face)
     (propertize "∅" 'face 'shadow)))
 
-(defun xlsx-diff--change-line (change)
-  "Return the one-line text of CHANGE, marked as a change line."
-  (let* ((label (xlsx-diff--change-label change))
+(defun xlsx-diff--change-line (change axis)
+  "Return the one-line text of CHANGE, marked as a change line.
+AXIS is the grouping of the report.  If neither side has a value, the
+line shows the type of the change in place of the values."
+  (let* ((item (xlsx-diff-change-item change))
+         (old-item (xlsx-diff-change-old change))
+         (new-item (xlsx-diff-change-new change))
+         (label (xlsx-diff-item-label item axis old-item))
          (type (xlsx-diff-change-type change))
-         (merge-p (eq (xlsx-diff-change-kind change) 'merge))
-         (old (xlsx-diff-change-old change))
-         (new (xlsx-diff-change-new change))
+         (old (and old-item (xlsx-diff-item-value old-item)))
+         (new (and new-item (xlsx-diff-item-value new-item)))
          (face (if (eq type 'added) 'xlsx-diff-added 'xlsx-diff-removed))
-         (merge-text (propertize (symbol-name type) 'face face))
+         (type-text (propertize (symbol-name type) 'face face))
          (old-text (xlsx-diff--side-text old 'xlsx-diff-removed))
          (arrow (propertize " → " 'face 'xlsx-diff-changed))
          (new-text (xlsx-diff--side-text new 'xlsx-diff-added))
-         (values (if merge-p merge-text (concat old-text arrow new-text)))
+         (values (if (or old new)
+                     (concat old-text arrow new-text)
+                   type-text))
          (line (concat label ": " values)))
     ;; The change itself, so a command can find its line again.
     (propertize line 'xlsx-diff-change change)))
 
-(defun xlsx-diff--insert-changes (changes)
-  "Insert one line for each of CHANGES."
+(defun xlsx-diff--insert-changes (changes axis)
+  "Insert one line for each of CHANGES, labelled for the grouping AXIS."
   (dolist (change changes)
-    (let ((line (xlsx-diff--change-line change)))
+    (let ((line (xlsx-diff--change-line change axis)))
       (insert line "\n"))))
 
 ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
@@ -596,7 +681,8 @@ A column title has the header of its first change, if there is one."
         (format "Row %d" number)
       (let* ((letters (xlsx-diff-column-name number))
              (first-change (cadr group))
-             (header (xlsx-diff-change-header first-change)))
+             (item (xlsx-diff-change-item first-change))
+             (header (xlsx-diff-cell-header item)))
         (if header
             (format "Column %s [%s]" letters header)
           (format "Column %s" letters))))))
@@ -612,14 +698,14 @@ A column title has the header of its first change, if there is one."
     (dolist (group (xlsx-diff-sheet-groups sheet))
       (let ((group-title (xlsx-diff--group-title axis group)))
         (xlsx-diff--insert-heading 2 group-title)
-        (xlsx-diff--insert-changes (cdr group))))
+        (xlsx-diff--insert-changes (cdr group) axis)))
     (when hidden
       (xlsx-diff--insert-heading 2 "Hidden changes")
-      (xlsx-diff--insert-changes hidden))
+      (xlsx-diff--insert-changes hidden axis))
     ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
     (when names
       (xlsx-diff--insert-heading 2 "Sheet Named Ranges")
-      (xlsx-diff--insert-changes names))))
+      (xlsx-diff--insert-changes names axis))))
 
 (defun xlsx-diff--insert-report (report old-label new-label)
   "Insert REPORT at point, below lines that name OLD-LABEL and NEW-LABEL."
@@ -631,7 +717,7 @@ A column title has the header of its first change, if there is one."
         (xlsx-diff--insert-sheet sheet))
       (when names
         (xlsx-diff--insert-heading 1 "Workbook Named Ranges")
-        (xlsx-diff--insert-changes names)))))
+        (xlsx-diff--insert-changes names 'row)))))
 
 ;;;; Controller
 
@@ -640,18 +726,20 @@ A column title has the header of its first change, if there is one."
   :group 'tools
   :prefix "xlsx-diff-")
 
-(defcustom xlsx-diff-by-column nil
-  "If non-nil, label each cell with the header text of its column.
-This passes `--by-column' to the tool.  A header row must have at least
-three text cells in the first 20 rows."
-  :type 'boolean)
+(defcustom xlsx-diff-default-axis 'row
+  "The axis on which a new comparison groups the cell changes.
+`row' groups by sheet and row.  `column' groups by sheet and column, and
+shows the header text of each column.  `xlsx-diff-toggle-grouping'
+changes the axis of one buffer."
+  :type '(choice (const :tag "Row" row)
+                 (const :tag "Column" column)))
 
 (defconst xlsx-diff--script
   (let ((package-directory (file-name-directory (or load-file-name
                                                      buffer-file-name
                                                      default-directory))))
-    (expand-file-name "xlsx_textconv.py" package-directory))
-  "File name of the Python tool that dumps a workbook as text.")
+    (expand-file-name "xlsx_diff.py" package-directory))
+  "File name of the Python tool that dumps a workbook as JSON Lines.")
 
 (defconst xlsx-diff--root
   (let* ((package-directory (file-name-directory xlsx-diff--script))
@@ -693,8 +781,7 @@ Return the status of `envrc-mode': `on', `denied', `error' or `none'."
 ENV-STATUS is as for `xlsx-diff-tool-command'.  Signal a `user-error' if
 the devshell environment cannot load or `uv' is missing."
   (let ((command (condition-case nil
-                     (xlsx-diff-tool-command env-status xlsx-diff--script
-                                             xlsx-diff-by-column path)
+                     (xlsx-diff-tool-command env-status xlsx-diff--script path)
                    (xlsx-diff-env-denied
                     (user-error "direnv does not allow %s.envrc; run `direnv allow' there or M-x envrc-allow in a buffer there"
                                 xlsx-diff--root))
@@ -754,7 +841,7 @@ unique."
     ""))
 
 (defun xlsx-diff--dump (path temp-dir index)
-  "Return the text dump of the workbook PATH.
+  "Return the JSON Lines dump of the workbook PATH.
 Keep the standard error of the tool in a file of TEMP-DIR that INDEX makes
 unique.  Signal a `user-error' with that text if the tool fails.
 If the Nix devshell is usable, the tool runs with its environment."
@@ -777,26 +864,35 @@ If the Nix devshell is usable, the tool runs with its environment."
                         path status errors)))
         (buffer-string)))))
 
-(defun xlsx-diff--compute-report (old-side new-side axis)
-  "Return the `xlsx-diff-report' between the workbooks OLD-SIDE and NEW-SIDE.
-Group the cell changes on AXIS.  Remove the temporary files before it
-returns."
+(defun xlsx-diff--make-dump-function (temp-dir)
+  "Return a function that dumps a side to text, using files in TEMP-DIR.
+The function takes a side, writes its blob if it is a revision, runs the
+tool and returns the dump text.  Each call uses the next index of TEMP-DIR."
+  (let ((index 0))
+    (lambda (side)
+      (let* ((path (xlsx-diff--side-path side temp-dir index))
+             (text (xlsx-diff--dump path temp-dir index)))
+        (setq index (1+ index))
+        text))))
+
+(defun xlsx-diff--read-sides (old-side new-side)
+  "Return (OLD-ITEMS . NEW-ITEMS) for the workbooks OLD-SIDE and NEW-SIDE.
+Remove the temporary files before it returns."
   (let ((temp-dir (make-temp-file "xlsx-diff" t)))
     (unwind-protect
         (let* ((default-directory temp-dir)
-               (old-path (xlsx-diff--side-path old-side temp-dir 0))
-               (new-path (xlsx-diff--side-path new-side temp-dir 1))
-               (old-text (xlsx-diff--dump old-path temp-dir 0))
-               (new-text (xlsx-diff--dump new-path temp-dir 1))
-               (old-items (xlsx-diff-parse-dump old-text))
-               (new-items (xlsx-diff-parse-dump new-text)))
-          (xlsx-diff-build-report old-items new-items axis))
+               (dump-function (xlsx-diff--make-dump-function temp-dir)))
+          (xlsx-diff-read-items dump-function old-side new-side))
       (delete-directory temp-dir t))))
 
 ;;;;; Buffer and mode
 
 (defvar-local xlsx-diff--request nil
   "The (OLD-SIDE . NEW-SIDE) that the buffer shows, for `xlsx-diff-refresh'.")
+
+(defvar-local xlsx-diff--items nil
+  "The (OLD-ITEMS . NEW-ITEMS) that the buffer shows.
+`xlsx-diff-toggle-grouping' groups them again without the tool.")
 
 (defvar-local xlsx-diff--axis 'row
   "The axis, `row' or `column', on which the buffer groups cell changes.")
@@ -896,16 +992,14 @@ If there is none, move to the start of the buffer."
 
 (defun xlsx-diff-toggle-grouping ()
   "Group the cell changes by column if they are grouped by row, else by row.
-This runs the comparison again.  Point stays on the same change."
+This does not run the tool again.  Point stays on the same change."
   (interactive)
-  (unless xlsx-diff--request
+  (unless xlsx-diff--items
     (user-error "This buffer has no comparison to regroup"))
   (let* ((line-start (line-beginning-position))
          (change (get-text-property line-start 'xlsx-diff-change))
-         (old-side (car xlsx-diff--request))
-         (new-side (cdr xlsx-diff--request))
          (axis (xlsx-diff--cross-axis xlsx-diff--axis)))
-    (xlsx-diff--show old-side new-side axis)
+    (xlsx-diff--redraw axis)
     (when change
       (xlsx-diff--goto-change change))
     (message "Grouped by %s" axis)))
@@ -930,23 +1024,31 @@ changes, sheet named ranges and workbook named ranges.
   (setq-local truncate-lines nil)
   (outline-minor-mode 1))
 
+(defun xlsx-diff--redraw (axis)
+  "Group the items of the current buffer on AXIS and draw the report."
+  (let* ((old-items (car xlsx-diff--items))
+         (new-items (cdr xlsx-diff--items))
+         (report (xlsx-diff-build-report old-items new-items axis))
+         (old-label (xlsx-diff--side-label (car xlsx-diff--request)))
+         (new-label (xlsx-diff--side-label (cdr xlsx-diff--request))))
+    (setq xlsx-diff--axis axis)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (xlsx-diff--insert-report report old-label new-label))
+    (goto-char (point-min))))
+
 (defun xlsx-diff--show (old-side new-side axis)
   "Compare OLD-SIDE with NEW-SIDE and show the result in its buffer.
 Group the cell changes on AXIS, `row' or `column'."
-  (let* ((report (xlsx-diff--compute-report old-side new-side axis))
+  (let* ((items (xlsx-diff--read-sides old-side new-side))
          (name (xlsx-diff--buffer-name old-side new-side))
-         (old-label (xlsx-diff--side-label old-side))
-         (new-label (xlsx-diff--side-label new-side))
          (buffer (get-buffer-create name)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'xlsx-diff-mode)
         (xlsx-diff-mode))
       (setq xlsx-diff--request (cons old-side new-side))
-      (setq xlsx-diff--axis axis)
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (xlsx-diff--insert-report report old-label new-label))
-      (goto-char (point-min)))
+      (setq xlsx-diff--items items)
+      (xlsx-diff--redraw axis))
     (pop-to-buffer buffer)))
 
 ;;;;; Commands
@@ -965,7 +1067,7 @@ Group the cell changes on AXIS, `row' or `column'."
          (new-file (expand-file-name new))
          (old-side (xlsx-diff-side-create :file old-file))
          (new-side (xlsx-diff-side-create :file new-file)))
-    (xlsx-diff--show old-side new-side 'row)))
+    (xlsx-diff--show old-side new-side xlsx-diff-default-axis)))
 
 (defun xlsx-diff--read-revisions ()
   "Read the arguments for `xlsx-diff-file-revisions'."
@@ -1001,7 +1103,7 @@ means the file in the Git index."
          (relative (file-relative-name absolute root))
          (old-side (xlsx-diff--revision-side root relative rev-a))
          (new-side (xlsx-diff--revision-side root relative rev-b)))
-    (xlsx-diff--show old-side new-side 'row)))
+    (xlsx-diff--show old-side new-side xlsx-diff-default-axis)))
 
 ;;;;; Magit
 

@@ -1,0 +1,4 @@
+{
+  "include": ["lisp/xlsx-diff"],
+  "reportImplicitRelativeImport": false
+}
