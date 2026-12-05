@@ -11,9 +11,9 @@
 ;; header text of its column, and a renamed header shows as a change.
 ;;
 ;; The Python tool `xlsx_diff.py' (next to this file) prints one JSON
-;; object per line for each item of a workbook.  The `kind' field of an
-;; object selects its type in the Model: `xlsx-diff-make-item' makes one
-;; `xlsx-diff-item' type for each kind.  If `nix' and `direnv'
+;; object per line for each item of a workbook.  `xlsx-diff-make-item'
+;; turns each object into an `xlsx-diff-item', or into a subtype for a
+;; kind with its own behavior.  If `nix' and `direnv'
 ;; exist and the envrc package is installed, the tool runs with
 ;; `python3' in the Nix devshell of this repository (flake.nix and
 ;; .envrc at the top), through `envrc-mode' in a buffer at that
@@ -23,11 +23,13 @@
 ;; unique kind, sheet and key, so the Model compares the two dumps by
 ;; key and needs no `diff' program.
 ;;
-;; To add a kind of item: add a Python class and extractor in the tool,
-;; and here one `cl-defstruct' that includes `xlsx-diff-item', with
-;; methods of `xlsx-diff-make-item', `xlsx-diff-item-kind',
-;; `xlsx-diff-item-value', `xlsx-diff-item-rank' (if it is not last) and
-;; `xlsx-diff-item-label'.
+;; To add a kind of item: add a Python class and extractor in the tool.
+;; Here, a kind of key and text value needs no code.  Add it to
+;; `xlsx-diff--kind-ranks' if it must not sort last, and to
+;; `xlsx-diff--kind-words' if its name is not the right word for its
+;; change lines.  A kind with its own behavior gets a `cl-defstruct' that
+;; includes `xlsx-diff-item', a method of `xlsx-diff-make-item', and
+;; methods of `xlsx-diff-item-changed-p' or `xlsx-diff-item-label'.
 ;;
 ;; Commands:
 ;;   `xlsx-diff-files'          compare two files.
@@ -55,137 +57,61 @@
 
 ;;;;; Items
 
-(cl-defstruct (xlsx-diff-item (:constructor nil) (:copier nil))
-  "One part of a workbook that the tool prints.
-SHEET is the sheet title, or nil for a workbook-level item.  KEY
-identifies the item inside its sheet.  A type that includes this one adds
-its own fields.  Items of the same type, sheet and key are the same item."
-  sheet key)
+;; Most kinds are data: a key and a text value.  They share the type
+;; `xlsx-diff-item' and differ only by KIND and the tables below.  A kind
+;; with its own behavior gets a subtype and methods, as `xlsx-diff-cell'.
 
-(cl-defstruct (xlsx-diff-sheet-state (:include xlsx-diff-item)
-                                     (:constructor xlsx-diff-sheet-state-create)
-                                     (:copier nil))
-  "The visibility of a sheet.  KEY is \"state\".  VALUE is its text."
-  value)
+(cl-defstruct (xlsx-diff-item (:constructor xlsx-diff-item-create)
+                              (:copier nil))
+  "One part of a workbook that the tool prints.
+KIND is the symbol of the `kind' field, such as `merge' or `name'.
+SHEET is the sheet title, or nil for a workbook-level item.  KEY
+identifies the item inside its sheet.  VALUE is the text that the
+comparison reads, or nil, as for a merged range.  Items of the same
+kind, sheet and key are the same item."
+  kind sheet key value)
 
 (cl-defstruct (xlsx-diff-cell (:include xlsx-diff-item)
                               (:constructor xlsx-diff-cell-create)
                               (:copier nil))
   "A cell.  KEY is the coordinate.  VALUE is the text of its value.
 HEADER is the header text of its column, or nil."
-  value header)
-
-(cl-defstruct (xlsx-diff-merge (:include xlsx-diff-item)
-                               (:constructor xlsx-diff-merge-create)
-                               (:copier nil))
-  "A merged range.  KEY is the range.  It has no value.")
-
-(cl-defstruct (xlsx-diff-validation (:include xlsx-diff-item)
-                                    (:constructor xlsx-diff-validation-create)
-                                    (:copier nil))
-  "A data validation.  KEY is its sqref.  VALUE describes the rule."
-  value)
-
-(cl-defstruct (xlsx-diff-name (:include xlsx-diff-item)
-                              (:constructor xlsx-diff-name-create)
-                              (:copier nil))
-  "A defined name.  KEY is the name.  VALUE is its target.
-SHEET is nil for a name of the workbook."
-  value)
-
-(cl-defstruct (xlsx-diff-unknown (:include xlsx-diff-item)
-                                 (:constructor xlsx-diff-unknown-create)
-                                 (:copier nil))
-  "An item of a kind that this version of the Model does not know.
-KIND is the kind symbol.  VALUE is the `value' field of the object, or nil."
-  kind value)
+  header)
 
 (cl-defgeneric xlsx-diff-make-item (kind object)
   "Return the item of KIND that the plist OBJECT describes.
-KIND is the interned `kind' field of the object.  A kind that has no
-method makes an `xlsx-diff-unknown'.")
+KIND is the interned `kind' field of the object.  The default method
+makes an `xlsx-diff-item'.  A kind with its own subtype has a method.")
 
 (cl-defmethod xlsx-diff-make-item (kind object)
-  (xlsx-diff-unknown-create :sheet (plist-get object :sheet)
-                            :key (plist-get object :key)
-                            :kind kind
-                            :value (plist-get object :value)))
-
-(cl-defmethod xlsx-diff-make-item ((_kind (eql 'sheet-state)) object)
-  (xlsx-diff-sheet-state-create :sheet (plist-get object :sheet)
-                                :key (plist-get object :key)
-                                :value (plist-get object :value)))
+  (xlsx-diff-item-create :kind kind
+                         :sheet (plist-get object :sheet)
+                         :key (plist-get object :key)
+                         :value (plist-get object :value)))
 
 (cl-defmethod xlsx-diff-make-item ((_kind (eql 'cell)) object)
-  (xlsx-diff-cell-create :sheet (plist-get object :sheet)
+  (xlsx-diff-cell-create :kind 'cell
+                         :sheet (plist-get object :sheet)
                          :key (plist-get object :key)
                          :value (plist-get object :value)
                          :header (plist-get object :header)))
 
-(cl-defmethod xlsx-diff-make-item ((_kind (eql 'merge)) object)
-  (xlsx-diff-merge-create :sheet (plist-get object :sheet)
-                          :key (plist-get object :key)))
+(defconst xlsx-diff--kind-ranks
+  '((sheet-state . 0)
+    (merge . 1)
+    (validation . 2))
+  "Alist from a kind to its sort rank among the hidden changes of a sheet.
+A lower rank comes first.  A kind that is not here has the rank
+`xlsx-diff--default-rank'.")
 
-(cl-defmethod xlsx-diff-make-item ((_kind (eql 'validation)) object)
-  (xlsx-diff-validation-create :sheet (plist-get object :sheet)
-                               :key (plist-get object :key)
-                               :value (plist-get object :value)))
+(defconst xlsx-diff--default-rank 3
+  "Sort rank of a kind that `xlsx-diff--kind-ranks' does not list.")
 
-(cl-defmethod xlsx-diff-make-item ((_kind (eql 'name)) object)
-  (xlsx-diff-name-create :sheet (plist-get object :sheet)
-                         :key (plist-get object :key)
-                         :value (plist-get object :value)))
-
-(cl-defgeneric xlsx-diff-item-kind (item)
-  "Return the kind symbol of ITEM.")
-
-(cl-defmethod xlsx-diff-item-kind ((item xlsx-diff-item))
-  (error "Item type has no kind: %S" item))
-
-(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-sheet-state)) 'sheet-state)
-(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-cell)) 'cell)
-(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-merge)) 'merge)
-(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-validation)) 'validation)
-(cl-defmethod xlsx-diff-item-kind ((_item xlsx-diff-name)) 'name)
-(cl-defmethod xlsx-diff-item-kind ((item xlsx-diff-unknown))
-  (xlsx-diff-unknown-kind item))
-
-(cl-defgeneric xlsx-diff-item-value (item)
-  "Return the text that the comparison reads from ITEM, or nil.")
-
-(cl-defmethod xlsx-diff-item-value ((_item xlsx-diff-item))
-  nil)
-
-(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-sheet-state))
-  (xlsx-diff-sheet-state-value item))
-
-(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-cell))
-  (xlsx-diff-cell-value item))
-
-(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-validation))
-  (xlsx-diff-validation-value item))
-
-(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-name))
-  (xlsx-diff-name-value item))
-
-(cl-defmethod xlsx-diff-item-value ((item xlsx-diff-unknown))
-  (xlsx-diff-unknown-value item))
-
-(cl-defgeneric xlsx-diff-item-rank (item)
-  "Return the sort rank of ITEM among the hidden changes of a sheet.
-A lower rank comes first.")
-
-(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-item))
-  3)
-
-(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-sheet-state))
-  0)
-
-(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-merge))
-  1)
-
-(cl-defmethod xlsx-diff-item-rank ((_item xlsx-diff-validation))
-  2)
+(defun xlsx-diff-item-rank (item)
+  "Return the sort rank of ITEM among the hidden changes of a sheet."
+  (let* ((kind (xlsx-diff-item-kind item))
+         (entry (assq kind xlsx-diff--kind-ranks)))
+    (if entry (cdr entry) xlsx-diff--default-rank)))
 
 (cl-defgeneric xlsx-diff-item-changed-p (old new axis)
   "Return non-nil if the item NEW differs from OLD, the same item before.
@@ -608,8 +534,25 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
 AXIS is `row' or `column', the grouping of the report.  PREVIOUS is the
 old version of ITEM, or nil.")
 
+(defconst xlsx-diff--kind-words
+  '((sheet-state . nil)
+    ;; A named range has no word: its heading says what it is.
+    (name . nil)
+    (merge . "merged")
+    (validation . "validation"))
+  "Alist from a kind to the word before the key in a change line, or nil.
+A kind that is not here uses its own name as the word.")
+
+(defun xlsx-diff--kind-word (kind)
+  "Return the word that names KIND in a change line, or nil."
+  (let ((entry (assq kind xlsx-diff--kind-words)))
+    (if entry (cdr entry) (symbol-name kind))))
+
 (cl-defmethod xlsx-diff-item-label ((item xlsx-diff-item) _axis &optional _previous)
-  (xlsx-diff-item-key item))
+  (let* ((kind (xlsx-diff-item-kind item))
+         (word (xlsx-diff--kind-word kind))
+         (key (xlsx-diff-item-key item)))
+    (if word (format "%s %s" word key) key)))
 
 (cl-defmethod xlsx-diff-item-label ((item xlsx-diff-cell) axis &optional previous)
   (let* ((key (xlsx-diff-item-key item))
@@ -621,23 +564,6 @@ old version of ITEM, or nil.")
       (format "%s [%s → %s]" key (or old-header "∅") (or header "∅")))
      (header (format "%s [%s]" key header))
      (t key))))
-
-(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-merge) _axis &optional _previous)
-  (let ((range (xlsx-diff-item-key item)))
-    (format "merged %s" range)))
-
-(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-validation) _axis &optional _previous)
-  (let ((sqref (xlsx-diff-item-key item)))
-    (format "validation %s" sqref)))
-
-;; A named range has no word: its heading says what it is.
-(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-name) _axis &optional _previous)
-  (xlsx-diff-item-key item))
-
-(cl-defmethod xlsx-diff-item-label ((item xlsx-diff-unknown) _axis &optional _previous)
-  (let ((kind (xlsx-diff-unknown-kind item))
-        (key (xlsx-diff-item-key item)))
-    (format "%s %s" kind key)))
 
 (defun xlsx-diff--side-text (value face)
   "Return VALUE in FACE, or a dim mark if VALUE is nil."
