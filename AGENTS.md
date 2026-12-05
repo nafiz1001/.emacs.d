@@ -139,8 +139,13 @@ Asynchronous work:
 
 #### Model
 - Write the Model with OOP or a DSL:
-  - OOP: `cl-defstruct` for types, `cl-defgeneric` and `cl-defmethod` for behavior that changes with the type.
+  - OOP: `cl-defstruct` for types. Use `:include` for slots that types share.
   - DSL: a macro that defines Model objects from a declarative form. Its expansion obeys the rules of this section.
+- Use `cl-defgeneric` and `cl-defmethod` only if both conditions are true:
+  - Each type needs different code, not only a different value.
+  - Another package adds types. A test type does not count.
+- For a fixed set of types, write one function with `cl-etypecase`.
+- Do not define a generic function that has only one method.
 - Write the Model so that a port to Common Lisp or another Lisp-2 changes only names:
   - Use `cl-lib` forms that have a Common Lisp equivalent (`cl-defstruct` → `defstruct`, `cl-loop` → `loop`, `cl-check-type` → `check-type`).
   - Use `#'name` for a function argument and `funcall` or `apply` for a function value (for example a subscriber or a runner). Do not call a variable as a function by its name.

@@ -61,26 +61,24 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
                ((symbol-function 'executable-find) (lambda (_program) "/bin/x")))
        ,@body)))
 
-;; A command type gives the program podman or podman-compose.  The
-;; process tests run sh, so that they need no podman.  This type gives
-;; the program "sh".
-(cl-defstruct (podman-runner-tests--sh-command
-               (:include podman-runner-command)
-               (:constructor podman-runner-tests--make-sh-command)
-               (:copier nil))
-  "A command that runs sh.")
-
-(cl-defmethod podman-runner-command-program
-  ((_cmd podman-runner-tests--sh-command))
+(defun podman-runner-tests--sh-program (_cmd)
+  "Return \"sh\", the program of each command in the process tests."
   "sh")
 
-(cl-defmethod podman-runner-command-file-args
-  ((_cmd podman-runner-tests--sh-command))
-  nil)
+;; The process tests run sh, so that they need no podman.  The filter
+;; and the sentinel read the program while the test waits, so BODY must
+;; include the wait.
+(defmacro podman-runner-tests--with-sh (&rest body)
+  "Run BODY where the program of each command is sh."
+  (declare (indent 0))
+  `(cl-letf (((symbol-function 'podman-runner-command-program)
+              #'podman-runner-tests--sh-program))
+     ,@body))
 
 (defun podman-runner-tests--sh (workdir &rest args)
-  "Return a command that runs \"sh ARGS\" in WORKDIR."
-  (podman-runner-tests--make-sh-command :args args :workdir workdir))
+  "Return a command that runs \"sh ARGS\" in WORKDIR.
+Use it in `podman-runner-tests--with-sh'."
+  (podman-runner--make-podman-command :args args :workdir workdir))
 
 (defun podman-runner-tests--stack (&optional workdir)
   "Return a stack in WORKDIR (default /srv/freezeman/) with one file."
@@ -134,7 +132,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (should (equal (podman-runner-subcommand compose) "exec db"))
     (should (equal (podman-runner-subcommand volume) "volume rm"))))
 
-(ert-deftest podman-runner-tests-generics ()
+(ert-deftest podman-runner-tests-command-types ()
   "Each command type gives its program and its file arguments."
   (let ((compose (podman-runner--make-compose-command
                   :files '("/a.yaml" "/b.yaml") :args '("up") :workdir "/x/"))
@@ -143,11 +141,17 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
         (sh (podman-runner-tests--sh "/x/" "-c" "true")))
     (should (equal (podman-runner-command-program compose) "podman-compose"))
     (should (equal (podman-runner-command-program podman) "podman"))
-    (should (equal (podman-runner-command-program sh) "sh"))
     (should (equal (podman-runner-command-file-args compose)
                    '("-f" "/a.yaml" "-f" "/b.yaml")))
     (should-not (podman-runner-command-file-args podman))
-    (should (equal (podman-runner-command-words sh) '("sh" "-c" "true")))))
+    (podman-runner-tests--with-sh
+      (should (equal (podman-runner-command-words sh)
+                     '("sh" "-c" "true"))))))
+
+(ert-deftest podman-runner-tests-command-type-unknown ()
+  "A value that is not a command subtype has no program and no files."
+  (should-error (podman-runner-command-program "podman"))
+  (should-error (podman-runner-command-file-args nil)))
 
 (ert-deftest podman-runner-tests-subcommand-options ()
   "The subcommand stops at the first option, and has at most two words."
@@ -807,21 +811,22 @@ BUFFER and the WORKDIR bound.  The macro cleans up."
   (declare (indent 1))
   (let ((script (nth 3 spec))
         (keys (nthcdr 4 spec)))
-    `(let* ((,(nth 1 spec) (podman-runner-tests--comint-buffer))
-            (,(nth 2 spec) (file-name-as-directory
-                            (make-temp-file "pr-run-" t)))
-            (command (podman-runner-tests--sh ,(nth 2 spec) "-c" ,script))
-            (podman-runner-tests--recorded nil)
-            (,(nth 0 spec) (podman-runner-run-process
-                            command :buffer ,(nth 1 spec) :type 'pipe
-                            ,@keys)))
-       (podman-runner-subscribe ,(nth 0 spec) #'podman-runner-tests--record)
-       (unwind-protect
-           (progn
-             (podman-runner-tests--wait-ended)
-             ,@body)
-         (kill-buffer ,(nth 1 spec))
-         (delete-directory ,(nth 2 spec) t)))))
+    `(podman-runner-tests--with-sh
+       (let* ((,(nth 1 spec) (podman-runner-tests--comint-buffer))
+              (,(nth 2 spec) (file-name-as-directory
+                              (make-temp-file "pr-run-" t)))
+              (command (podman-runner-tests--sh ,(nth 2 spec) "-c" ,script))
+              (podman-runner-tests--recorded nil)
+              (,(nth 0 spec) (podman-runner-run-process
+                              command :buffer ,(nth 1 spec) :type 'pipe
+                              ,@keys)))
+         (podman-runner-subscribe ,(nth 0 spec) #'podman-runner-tests--record)
+         (unwind-protect
+             (progn
+               (podman-runner-tests--wait-ended)
+               ,@body)
+           (kill-buffer ,(nth 1 spec))
+           (delete-directory ,(nth 2 spec) t))))))
 
 (ert-deftest podman-runner-tests-run-process-ended ()
   "A subscriber gets the exit status, and the run has its process."
@@ -923,70 +928,72 @@ BUFFER and the WORKDIR bound.  The macro cleans up."
 (ert-deftest podman-runner-tests-run-steps-stop ()
   "The chain stops at the first step that fails and logs it."
   (skip-unless (executable-find "sh"))
-  (podman-runner-tests--with-events
-    (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
-           (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
-           (first (podman-runner-tests--sh root "-c" "echo first"))
-           (failing (podman-runner-tests--sh root "-c" "exit 3"))
-           (never (podman-runner-tests--sh root "-c" "echo never"))
-           (steps (list (podman-runner-step :command first)
-                        (podman-runner-step :command failing)
-                        (podman-runner-step :command never)))
-           (name "*podman-runner-tests-steps*")
-           (root-name (file-name-nondirectory (directory-file-name root))))
-      (unwind-protect
-          (let ((chain (podman-runner-run-steps steps :buffer name
-                                                :label "Test")))
-            (should (podman-runner-chain-p chain))
-            (should (equal (podman-runner-chain-steps chain) steps))
-            (with-timeout (30 (error "The steps did not stop"))
-              (while (not (let ((buffer (get-buffer
-                                         (format "*podman-runner events: %s*"
-                                                 root-name))))
-                            (and buffer
-                                 (with-current-buffer buffer
-                                   (string-match-p "\\[steps failed\\]"
-                                                   (buffer-string))))))
-                (accept-process-output nil 0.1)))
-            (should (eq (podman-runner-chain-state chain) :failed))
-            (let ((events (podman-runner-tests--events-text root-name))
-                  (output (with-current-buffer name (buffer-string))))
-              (should (string-match-p "^\\[step 1/3\\]" events))
-              (should (string-match-p "^\\[step 2/3\\]" events))
-              (should-not (string-match-p "^\\[step 3/3\\]" events))
-              (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
-                                      events))
-              (should (string-match-p "=== step 1/3: sh -c echo\\\\ first ==="
-                                      output))
-              (should (string-match-p "first" output))
-              (should-not (string-match-p "never" output))))
-        (delete-directory root t)
-        (let ((kill-buffer-query-functions nil))
-          (kill-buffer name))))))
+  (podman-runner-tests--with-sh
+    (podman-runner-tests--with-events
+      (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
+             (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
+             (first (podman-runner-tests--sh root "-c" "echo first"))
+             (failing (podman-runner-tests--sh root "-c" "exit 3"))
+             (never (podman-runner-tests--sh root "-c" "echo never"))
+             (steps (list (podman-runner-step :command first)
+                          (podman-runner-step :command failing)
+                          (podman-runner-step :command never)))
+             (name "*podman-runner-tests-steps*")
+             (root-name (file-name-nondirectory (directory-file-name root))))
+        (unwind-protect
+            (let ((chain (podman-runner-run-steps steps :buffer name
+                                                  :label "Test")))
+              (should (podman-runner-chain-p chain))
+              (should (equal (podman-runner-chain-steps chain) steps))
+              (with-timeout (30 (error "The steps did not stop"))
+                (while (not (let ((buffer (get-buffer
+                                           (format "*podman-runner events: %s*"
+                                                   root-name))))
+                              (and buffer
+                                   (with-current-buffer buffer
+                                     (string-match-p "\\[steps failed\\]"
+                                                     (buffer-string))))))
+                  (accept-process-output nil 0.1)))
+              (should (eq (podman-runner-chain-state chain) :failed))
+              (let ((events (podman-runner-tests--events-text root-name))
+                    (output (with-current-buffer name (buffer-string))))
+                (should (string-match-p "^\\[step 1/3\\]" events))
+                (should (string-match-p "^\\[step 2/3\\]" events))
+                (should-not (string-match-p "^\\[step 3/3\\]" events))
+                (should (string-match-p "^\\[steps failed\\] [0-9:.]+ step 2/3"
+                                        events))
+                (should (string-match-p "=== step 1/3: sh -c echo\\\\ first ==="
+                                        output))
+                (should (string-match-p "first" output))
+                (should-not (string-match-p "never" output))))
+          (delete-directory root t)
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer name)))))))
 
 (ert-deftest podman-runner-tests-run-steps-pass ()
   "A chain whose steps pass ends in the state :done."
   (skip-unless (executable-find "sh"))
-  (podman-runner-tests--with-events
-    (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
-           (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
-           (one (podman-runner-tests--sh root "-c" "echo one"))
-           (two (podman-runner-tests--sh root "-c" "echo two"))
-           (steps (list (podman-runner-step :command one)
-                        (podman-runner-step :command two)))
-           (name "*podman-runner-tests-steps-pass*"))
-      (unwind-protect
-          (let ((chain (podman-runner-run-steps steps :buffer name
-                                                :label "Test")))
-            (with-timeout (30 (error "The steps did not end"))
-              (while (not (eq (podman-runner-chain-state chain) :done))
-                (accept-process-output nil 0.1)))
-            (let ((output (with-current-buffer name (buffer-string))))
-              (should (string-match-p "one" output))
-              (should (string-match-p "two" output))))
-        (delete-directory root t)
-        (let ((kill-buffer-query-functions nil))
-          (kill-buffer name))))))
+  (podman-runner-tests--with-sh
+    (podman-runner-tests--with-events
+      (let* ((display-buffer-alist '((".*" display-buffer-no-window)))
+             (root (file-name-as-directory (make-temp-file "pr-steps-" t)))
+             (one (podman-runner-tests--sh root "-c" "echo one"))
+             (two (podman-runner-tests--sh root "-c" "echo two"))
+             (steps (list (podman-runner-step :command one)
+                          (podman-runner-step :command two)))
+             (name "*podman-runner-tests-steps-pass*"))
+        (unwind-protect
+            (let ((chain (podman-runner-run-steps steps :buffer name
+                                                  :label "Test")))
+              (with-timeout (30 (error "The steps did not end"))
+                (while (not (eq (podman-runner-chain-state chain) :done))
+                  (accept-process-output nil 0.1)))
+              (let ((output (with-current-buffer name (buffer-string))))
+                (should (string-match-p "one" output))
+                (should (string-match-p "two" output))))
+          (delete-directory root t)
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer name)))))))
 
 (ert-deftest podman-runner-tests-tramp-shell ()
   "The shell runs bash in the directory of the container."

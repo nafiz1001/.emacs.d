@@ -154,13 +154,11 @@ SUBSCRIBERS is the list of the functions that get the object and an
 event, in the order of their subscription."
   subscribers)
 
-(cl-defgeneric podman-runner-subscribe (object function)
+(defun podman-runner-subscribe (object function)
   "Add FUNCTION to the subscribers of OBJECT.
 After a change, OBJECT calls FUNCTION with OBJECT and an event.  An event
-is a list whose first element is a keyword.")
-
-(cl-defmethod podman-runner-subscribe ((object podman-runner-observable)
-                                       function)
+is a list whose first element is a keyword."
+  (cl-check-type object podman-runner-observable)
   (let* ((subscribers (podman-runner-observable-subscribers object))
          (new (list function))
          (added (append subscribers new)))
@@ -230,29 +228,20 @@ the compose project."
 ;;
 ;;   (podman-runner-exec stack :service "db" :command '("sh" "-c" "ls -l"))
 
-(cl-defgeneric podman-runner-command-program (cmd)
-  "Return the program of CMD, for example \"podman\".")
+(defun podman-runner-command-program (cmd)
+  "Return the program of CMD, for example \"podman\"."
+  (cl-etypecase cmd
+    (podman-runner-compose-command "podman-compose")
+    (podman-runner-podman-command "podman")))
 
-(cl-defmethod podman-runner-command-program
-  ((_cmd podman-runner-compose-command))
-  "podman-compose")
-
-(cl-defmethod podman-runner-command-program
-  ((_cmd podman-runner-podman-command))
-  "podman")
-
-(cl-defgeneric podman-runner-command-file-args (cmd)
-  "Return the \"-f FILE\" words of CMD, or nil if its type has no files.")
-
-(cl-defmethod podman-runner-command-file-args
-  ((cmd podman-runner-compose-command))
-  (let ((files (podman-runner-compose-command-files cmd)))
-    (cl-loop for file in files
-             append (list "-f" file))))
-
-(cl-defmethod podman-runner-command-file-args
-  ((_cmd podman-runner-podman-command))
-  nil)
+(defun podman-runner-command-file-args (cmd)
+  "Return the \"-f FILE\" words of CMD, or nil if its type has no files."
+  (cl-etypecase cmd
+    (podman-runner-compose-command
+     (let ((files (podman-runner-compose-command-files cmd)))
+       (cl-loop for file in files
+                append (list "-f" file))))
+    (podman-runner-podman-command nil)))
 
 (defun podman-runner-command-words (cmd)
   "Return the list of words of CMD: the program, \"-f FILE\" pairs, args.
