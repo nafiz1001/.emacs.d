@@ -2,13 +2,17 @@
 
 ;;; Commentary:
 
-;; Show what changed between two .xlsx files: cell values and hidden
-;; changes (merged ranges, data validations, named ranges, sheet state).
+;; Show what changed between two .xlsx files: cell values, and the
+;; comments, hyperlinks and number formats of cells, and hidden changes
+;; (merged ranges, data validations, conditional formatting rules, Excel
+;; tables, named ranges, sheet state).
 ;; The viewer groups the changes by sheet and row, or by sheet and
 ;; column after `o' (`xlsx-diff-toggle-grouping'), and shows the old and
 ;; new value side by side.  It draws no grid.  `xlsx-diff-default-axis'
 ;; sets the first grouping.  In column grouping, each cell shows the
 ;; header text of its column, and a renamed header shows as a change.
+;; A comment, hyperlink or number format shows under the heading of its
+;; row or column, after the value change of the same cell.
 ;;
 ;; The Python tool `xlsx_diff.py' (next to this file) prints one JSON
 ;; object per line for each item of a workbook.  `xlsx-diff-make-item'
@@ -41,7 +45,8 @@
 ;;         -f ert-run-tests-batch-and-exit
 ;;
 ;; Known limits: an inserted row or column shows as many changed cells.
-;; Formats and styles are not compared.
+;; Styles other than number formats are not compared.  The formats of
+;; conditional formatting rules (fill, font) are not compared.
 
 ;;; Code:
 
@@ -99,12 +104,14 @@ makes an `xlsx-diff-item'.  A kind with its own subtype has a method.")
 (defconst xlsx-diff--kind-ranks
   '((sheet-state . 0)
     (merge . 1)
-    (validation . 2))
+    (validation . 2)
+    (table . 3)
+    (conditional-format . 4))
   "Alist from a kind to its sort rank among the hidden changes of a sheet.
 A lower rank comes first.  A kind that is not here has the rank
 `xlsx-diff--default-rank'.")
 
-(defconst xlsx-diff--default-rank 3
+(defconst xlsx-diff--default-rank 5
   "Sort rank of a kind that `xlsx-diff--kind-ranks' does not list.")
 
 (defun xlsx-diff-item-rank (item)
@@ -344,9 +351,17 @@ NEW-ITEMS."
         (setq removed (cons title removed))))
     (append new-titles (nreverse removed))))
 
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defconst xlsx-diff--cell-kinds
+  '(cell number-format comment hyperlink)
+  "Kinds whose key is a cell coordinate and that group with cells.
+At one coordinate the changes come in this order.")
+
 (defun xlsx-diff--cell-change-p (change)
-  "Return non-nil if CHANGE is a cell change."
-  (eq (xlsx-diff-change-kind change) 'cell))
+  "Return non-nil if CHANGE is a cell change.
+A change of a kind in `xlsx-diff--cell-kinds' is a cell change."
+  (let ((kind (xlsx-diff-change-kind change)))
+    (memq kind xlsx-diff--cell-kinds)))
 
 (defun xlsx-diff--name-change-p (change)
   "Return non-nil if CHANGE is a change of a named range."
@@ -366,18 +381,27 @@ AXIS is `row' or `column'."
   "Return the axis across AXIS: `column' for `row', `row' for `column'."
   (if (eq axis 'row) 'column 'row))
 
+(defun xlsx-diff--cell-kind-index (change)
+  "Return the position of the kind of CHANGE in `xlsx-diff--cell-kinds'."
+  (let ((kind (xlsx-diff-change-kind change)))
+    (cl-position kind xlsx-diff--cell-kinds)))
+
 (defun xlsx-diff--cell-change< (a b axis)
   "Return non-nil if the cell of change A comes before that of B.
-Compare the numbers on AXIS first, then the numbers across it."
+Compare the numbers on AXIS first, then the numbers across it.  At the
+same coordinate, compare the kinds in the order of `xlsx-diff--cell-kinds'."
   (let* ((position-a (xlsx-diff--change-position a))
          (position-b (xlsx-diff--change-position b))
          (cross (xlsx-diff--cross-axis axis))
          (major-a (xlsx-diff--axis-number position-a axis))
          (major-b (xlsx-diff--axis-number position-b axis))
          (minor-a (xlsx-diff--axis-number position-a cross))
-         (minor-b (xlsx-diff--axis-number position-b cross)))
+         (minor-b (xlsx-diff--axis-number position-b cross))
+         (kind-a (xlsx-diff--cell-kind-index a))
+         (kind-b (xlsx-diff--cell-kind-index b)))
     (or (< major-a major-b)
-        (and (= major-a major-b) (< minor-a minor-b)))))
+        (and (= major-a major-b) (< minor-a minor-b))
+        (and (= major-a major-b) (= minor-a minor-b) (< kind-a kind-b)))))
 
 (defun xlsx-diff--hidden-change< (a b)
   "Return non-nil if the hidden change A comes before B.
@@ -539,7 +563,9 @@ old version of ITEM, or nil.")
     ;; A named range has no word: its heading says what it is.
     (name . nil)
     (merge . "merged")
-    (validation . "validation"))
+    (validation . "validation")
+    (number-format . "number format")
+    (conditional-format . "conditional format"))
   "Alist from a kind to the word before the key in a change line, or nil.
 A kind that is not here uses its own name as the word.")
 
@@ -603,14 +629,15 @@ line shows the type of the change in place of the values."
 ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
 (defun xlsx-diff--group-title (axis group)
   "Return the heading text of GROUP, a (NUMBER . CHANGES) on AXIS.
-A column title has the header of its first change, if there is one."
+A column title has the header of the first cell change, if there is one.
+A comment or other cell part has no header."
   (let ((number (car group)))
     (if (eq axis 'row)
         (format "Row %d" number)
       (let* ((letters (xlsx-diff-column-name number))
-             (first-change (cadr group))
-             (item (xlsx-diff-change-item first-change))
-             (header (xlsx-diff-cell-header item)))
+             (items (mapcar #'xlsx-diff-change-item (cdr group)))
+             (cell (cl-find-if #'xlsx-diff-cell-p items))
+             (header (and cell (xlsx-diff-cell-header cell))))
         (if header
             (format "Column %s [%s]" letters header)
           (format "Column %s" letters))))))

@@ -46,6 +46,22 @@ more fields, such as (:value \"1\"); a nil value becomes a JSON null."
   "Return the line of the name KEY of SHEET (nil for the workbook) with VALUE."
   (xlsx-diff-tests--line "name" sheet key :value value))
 
+(defun xlsx-diff-tests--comment (sheet key value)
+  "Return the line of the comment on the cell KEY of SHEET with VALUE."
+  (xlsx-diff-tests--line "comment" sheet key :value value))
+
+(defun xlsx-diff-tests--number-format (sheet key value)
+  "Return the line of the number format of the cell KEY of SHEET with VALUE."
+  (xlsx-diff-tests--line "number-format" sheet key :value value))
+
+(defun xlsx-diff-tests--conditional-format (sheet key value)
+  "Return the line of the conditional format KEY of SHEET with VALUE."
+  (xlsx-diff-tests--line "conditional-format" sheet key :value value))
+
+(defun xlsx-diff-tests--table (sheet key value)
+  "Return the line of the table KEY of SHEET with VALUE."
+  (xlsx-diff-tests--line "table" sheet key :value value))
+
 (defun xlsx-diff-tests--dump (&rest lines)
   "Return the dump text of LINES."
   (string-join lines "\n"))
@@ -200,13 +216,20 @@ Group the cell changes on AXIS, `row' if nil."
     (should (eq 'xlsx-diff-item (type-of item)))
     (should (eq 'comment (xlsx-diff-item-kind item)))
     (should (equal "note" (xlsx-diff-item-value item)))
-    (should (= 3 (xlsx-diff-item-rank item)))
+    (should (= 5 (xlsx-diff-item-rank item)))
     (should (equal "comment A1" (xlsx-diff-item-label item 'row)))))
 
 (ert-deftest xlsx-diff-test-item-ranks ()
   (let ((items (xlsx-diff-parse-dump xlsx-diff-tests--dump-all-forms)))
-    (should (equal '(0 3 3 1 2 3 0 3)
+    (should (equal '(0 5 5 1 2 5 0 5)
                    (mapcar #'xlsx-diff-item-rank items)))))
+
+(ert-deftest xlsx-diff-test-table-and-conditional-format-ranks ()
+  (let* ((text (xlsx-diff-tests--dump
+                (xlsx-diff-tests--table "S" "Tbl" "ref=A1:B2")
+                (xlsx-diff-tests--conditional-format "S" "A2:C2" "type=cellIs")))
+         (items (xlsx-diff-parse-dump text)))
+    (should (equal '(3 4) (mapcar #'xlsx-diff-item-rank items)))))
 
 (ert-deftest xlsx-diff-test-read-items-uses-dump-function ()
   (let* ((old-side 'old)
@@ -491,6 +514,69 @@ Group the cell changes on AXIS, `row' if nil."
                              "Local: S!$A$1 → S!$A$2\n"
                              "* Workbook Named Ranges\n"
                              "Global: S!$B$1 → S!$B$2\n")
+                     (buffer-substring-no-properties (point-min) (point-max)))))))
+
+(ert-deftest xlsx-diff-test-group-cell-parts-follow-value-in-row ()
+  (let* ((old (xlsx-diff-tests--dump
+               (xlsx-diff-tests--sheet "S")
+               (xlsx-diff-tests--cell "S" "B2" "1")
+               (xlsx-diff-tests--comment "S" "B2" "'a' author='x'")))
+         (new (xlsx-diff-tests--dump
+               (xlsx-diff-tests--sheet "S")
+               (xlsx-diff-tests--cell "S" "B2" "2")
+               (xlsx-diff-tests--comment "S" "B2" "'b' author='x'")
+               (xlsx-diff-tests--number-format "S" "B2" "'0%'")
+               (xlsx-diff-tests--comment "S" "A2" "'new' author='x'")))
+         (report (xlsx-diff-tests--report old new))
+         (sheet (car (xlsx-diff-report-sheets report)))
+         (group (car (xlsx-diff-sheet-groups sheet)))
+         (kinds (mapcar (lambda (change)
+                          (list (xlsx-diff-change-kind change)
+                                (xlsx-diff-change-key change)))
+                        (cdr group))))
+    (should (= 1 (length (xlsx-diff-sheet-groups sheet))))
+    (should (null (xlsx-diff-sheet-hidden sheet)))
+    (should (equal '((comment "A2") (cell "B2") (number-format "B2") (comment "B2"))
+                   kinds))))
+
+(ert-deftest xlsx-diff-test-group-title-column-skips-leading-comment ()
+  (let* ((old (xlsx-diff-tests--sheet "S"))
+         (with-cell (xlsx-diff-tests--dump
+                     (xlsx-diff-tests--sheet "S")
+                     (xlsx-diff-tests--comment "S" "A2" "'c' author='x'")
+                     (xlsx-diff-tests--cell "S" "A9" "'v'" "Name")))
+         (comment-only (xlsx-diff-tests--dump
+                        (xlsx-diff-tests--sheet "S")
+                        (xlsx-diff-tests--comment "S" "A2" "'c' author='x'")))
+         (group-with-cell (car (xlsx-diff-sheet-groups
+                                (car (xlsx-diff-report-sheets
+                                      (xlsx-diff-tests--report old with-cell 'column))))))
+         (group-comment-only (car (xlsx-diff-sheet-groups
+                                   (car (xlsx-diff-report-sheets
+                                         (xlsx-diff-tests--report old comment-only 'column)))))))
+    (should (eq 'comment (xlsx-diff-change-kind (cadr group-with-cell))))
+    (should (equal "Column A [Name]"
+                   (xlsx-diff--group-title 'column group-with-cell)))
+    (should (equal "Column A"
+                   (xlsx-diff--group-title 'column group-comment-only)))))
+
+(ert-deftest xlsx-diff-test-view-renders-new-kind-labels ()
+  (let* ((old (xlsx-diff-tests--sheet "S"))
+         (new (xlsx-diff-tests--dump
+               (xlsx-diff-tests--sheet "S")
+               (xlsx-diff-tests--number-format "S" "C2" "'0%'")
+               (xlsx-diff-tests--conditional-format "S" "A2:C2" "type=cellIs")
+               (xlsx-diff-tests--table "S" "Tbl" "ref=A1:B2")))
+         (report (xlsx-diff-tests--report old new)))
+    (with-temp-buffer
+      (xlsx-diff--insert-report report "old.xlsx" "new.xlsx")
+      (should (equal (concat "Old: old.xlsx\nNew: new.xlsx\n\n"
+                             "* Sheet: S\n"
+                             "** Row 2\n"
+                             "number format C2: ∅ → '0%'\n"
+                             "** Hidden changes\n"
+                             "table Tbl: ∅ → ref=A1:B2\n"
+                             "conditional format A2:C2: ∅ → type=cellIs\n")
                      (buffer-substring-no-properties (point-min) (point-max)))))))
 
 (ert-deftest xlsx-diff-test-view-no-changes ()
