@@ -623,10 +623,12 @@ old version of ITEM, or nil.")
      (t key))))
 
 (cl-defmethod xlsx-diff-item-label ((item xlsx-diff-merge) _axis &optional _previous)
-  (format "merged %s" (xlsx-diff-item-key item)))
+  (let ((range (xlsx-diff-item-key item)))
+    (format "merged %s" range)))
 
 (cl-defmethod xlsx-diff-item-label ((item xlsx-diff-validation) _axis &optional _previous)
-  (format "validation %s" (xlsx-diff-item-key item)))
+  (let ((sqref (xlsx-diff-item-key item)))
+    (format "validation %s" sqref)))
 
 ;; A named range has no word: its heading says what it is.
 (cl-defmethod xlsx-diff-item-label ((item xlsx-diff-name) _axis &optional _previous)
