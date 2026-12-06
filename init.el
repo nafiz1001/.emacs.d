@@ -460,7 +460,11 @@
   ;; symbols, such as local variables, and symbol kinds from the server.
   ;; In modes without tree-sitter, imenu uses the major mode's own index.
   ;; Canary test: test/eglot-tests.el
-  (add-to-list 'eglot-stay-out-of 'imenu))
+  (add-to-list 'eglot-stay-out-of 'imenu)
+  ;; Emacs 31 Flymake runs a backend only in `trusted-content' files.
+  ;; Eglot starts the server without that check, and this backend only
+  ;; reports the diagnostics that the server sent.
+  (put 'eglot-flymake-backend 'flymake-always-safe t))
 
 ;; ESLint diagnostics beside the Eglot diagnostics, as a second Flymake
 ;; backend. Eglot gives a buffer only one language server. ESLint only
