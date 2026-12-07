@@ -126,7 +126,7 @@
 ;;             . freezeman-eglot-setup)
 ;;            (eglot-managed-mode . freezeman-flymake-eslint-setup))
 ;;     :custom
-;;     (freezeman-project-root "~/projects/freezeman/"))
+;;     (freezeman-project-root "~/Projects/freezeman/"))
 
 ;;; Code:
 

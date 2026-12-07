@@ -31,7 +31,7 @@
 ;;
 ;; Example:
 ;;
-;;   (let* ((stack (podman-runner-stack :workdir "~/projects/app/"
+;;   (let* ((stack (podman-runner-stack :workdir "~/Projects/app/"
 ;;                                      :files '("compose.yaml")
 ;;                                      :project "app"))
 ;;          (command (podman-runner-exec stack :service "web"

@@ -278,7 +278,7 @@
   ;; find-function-C-source-directory is a defvar, not a defcustom.
   ;; :custom sets it before find-func loads, and the defvar then
   ;; replaces the value with nil.
-  (let ((checkout "~/projects/emacs/src"))
+  (let ((checkout "~/Projects/emacs/src"))
     ;; On a system without the checkout, keep the default.  Then
     ;; find-function asks for the directory and does not signal an
     ;; error.
