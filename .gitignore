@@ -58,3 +58,20 @@ projects
 custom.el
 history
 recentf.eld
+
+# Python (the tools in lisp/)
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# direnv cache of the Nix devshell (flake.nix, .envrc)
+.direnv/
