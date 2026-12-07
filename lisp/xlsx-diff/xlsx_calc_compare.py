@@ -1,4 +1,4 @@
-"""Open two Excel workbooks in LibreOffice Calc with Compare Document, for `xlsx-diff.el`.
+"""Open two Excel workbooks in LibreOffice Calc with Compare Document.
 
 Usage: `xlsx_calc_compare.py --soffice SOFFICE OLD NEW`. The script starts LibreOffice (or uses the
 instance that runs), opens NEW as an untitled copy and runs Edit > Track Changes > Compare Document
@@ -17,6 +17,12 @@ import os
 import subprocess
 import sys
 import time
+from typing import TYPE_CHECKING, cast
+
+# Only for the casts: the types-unopy stubs type `uno.getComponentContext()` as Any.
+if TYPE_CHECKING:
+    from com.sun.star.bridge import XUnoUrlResolver
+    from com.sun.star.uno import XComponentContext
 
 try:
     import uno
@@ -25,7 +31,7 @@ try:
 except ImportError:
     print(
         "cannot import uno: install python3-uno, "
-        + "or set xlsx-diff-uno-python to the Python of LibreOffice",
+        + "or run this script with the Python of LibreOffice (in Emacs: set xlsx-diff-uno-python)",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -82,15 +88,20 @@ def _start_office(soffice, pipe_name):
 
 def _connect(pipe_name):
     """Return the component context of the office at PIPE_NAME, or None after the timeout."""
-    local_context = uno.getComponentContext()
-    resolver = local_context.getServiceManager().createInstanceWithContext(
-        "com.sun.star.bridge.UnoUrlResolver", local_context
+    local_context = cast("XComponentContext", cast(object, uno.getComponentContext()))
+    # The factory returns the base XInterface. The service implements XUnoUrlResolver.
+    resolver = cast(
+        "XUnoUrlResolver",
+        local_context.getServiceManager().createInstanceWithContext(
+            "com.sun.star.bridge.UnoUrlResolver", local_context
+        ),
     )
     url = f"uno:pipe,name={pipe_name};urp;StarOffice.ComponentContext"
     deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
     while True:
         try:
-            return resolver.resolve(url)
+            # The URL names StarOffice.ComponentContext, so the object is the component context.
+            return cast("XComponentContext", resolver.resolve(url))
         except NoConnectException:
             if time.monotonic() > deadline:
                 return None

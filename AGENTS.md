@@ -67,6 +67,11 @@ Write this form to `refresh.el` in the scratchpad directory. Replace the repo pa
   - If the user says yes, keep the file and include it in the commit. Put a comment directly above the code of the new feature. In the comment, give the path of the test file.
   - If the user says no, remove the new file, or remove the added tests from an existing file.
 
+## Python
+- Type-check Python code with `basedpyright` in the stricter `recommended` mode. `pyrightconfig.json` sets `"typeCheckingMode": "recommended"`. Do not lower the mode.
+- After a change to a Python file, run `basedpyright` at the top of this repo. Fix each error. Do not suppress an error with `# pyright: ignore` or `# type: ignore` without approval.
+- If a type stub is too loose (for example it gives `Any` or a union that the code never gets), narrow the type with `isinstance` or `cast`. Put a comment above it that says why.
+
 ## Emacs Lisp
 
 ### Named functions

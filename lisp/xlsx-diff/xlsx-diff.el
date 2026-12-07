@@ -29,6 +29,10 @@
 ;; `direnv allow' there one time.  Else `uv run' starts it, and the
 ;; PEP 723 header of the script gives it openpyxl.
 ;;
+;; A copy of the Python files is in `scripts/xlsx-diff/' of the
+;; freezeman-workspace repository (github.com/c3g/freezeman-workspace),
+;; for the team.  Keep the two copies identical.
+;;
 ;; To add a kind of item: add a Python class and extractor in the tool.
 ;; Here, a kind of key and text value needs no code.  Add it to
 ;; `xlsx-diff--kind-ranks' if it must not sort last, and to

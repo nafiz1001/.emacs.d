@@ -1,4 +1,5 @@
 {
   "include": ["lisp/xlsx-diff"],
-  "extraPaths": ["lisp/xlsx-diff"]
+  "extraPaths": ["lisp/xlsx-diff"],
+  "typeCheckingMode": "recommended"
 }

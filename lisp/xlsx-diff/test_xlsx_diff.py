@@ -6,6 +6,7 @@ from typing import Protocol, cast
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import Cell as XlCell
 from openpyxl.comments import Comment as XlComment
 from openpyxl.formatting.rule import Rule
 from openpyxl.workbook.defined_name import DefinedName
@@ -32,6 +33,7 @@ from xlsx_diff import (  # noqa: E402
     align_rows,
     compare_workbooks,
     main,
+    worksheets_of,
 )
 
 # Templates live in the freezeman repo, not here. Set the variable to a folder of .xlsx files to run the real-template test.
@@ -46,6 +48,16 @@ def _new_sheet(title: str = "Data") -> tuple[Workbook, Worksheet]:
     return wb, ws
 
 
+def _cell(ws: Worksheet, coordinate: str) -> XlCell:
+    """Return the one cell at `coordinate`.
+
+    The openpyxl stubs type `ws[...]` with the tuple of a range too, which has no cell attributes.
+    """
+    cell = ws[coordinate]
+    assert isinstance(cell, XlCell)
+    return cell
+
+
 def _save(wb: Workbook, path: Path) -> str:
     wb.save(path)
     return str(path)
@@ -55,7 +67,7 @@ def _items(path: str) -> list[Item]:
     """Run every extractor on the workbook at `path`, as the comparison does."""
     wb = load_workbook(path, data_only=False)
     items: list[Item] = []
-    for ws in wb.worksheets:
+    for ws in worksheets_of(wb):
         for extract_sheet in SHEET_EXTRACTORS:
             items.extend(extract_sheet(ws))
     for extract_workbook in WORKBOOK_EXTRACTORS:
@@ -177,7 +189,7 @@ def test_formula_objects_are_stable(tmp_path: Path):
 def test_comment_item(tmp_path: Path):
     wb, ws = _new_sheet()
     ws["B3"] = "x"
-    ws["B3"].comment = XlComment("check this", "Ann")
+    _cell(ws, "B3").comment = XlComment("check this", "Ann")
     items = _items(_save(wb, tmp_path / "comment.xlsx"))
     assert Comment(sheet="Data", key="B3", value="'check this' author='Ann'", row=3, column=2) in items
 
@@ -185,9 +197,9 @@ def test_comment_item(tmp_path: Path):
 def test_hyperlink_item_lists_only_set_fields(tmp_path: Path):
     wb, ws = _new_sheet()
     ws["A1"] = "site"
-    ws["A1"].hyperlink = "https://example.com/a"
+    _cell(ws, "A1").hyperlink = "https://example.com/a"
     ws["B1"] = "inside"
-    ws["B1"].hyperlink = "#Data!C3"
+    _cell(ws, "B1").hyperlink = "#Data!C3"
     items = _items(_save(wb, tmp_path / "link.xlsx"))
     links = {i.key: i for i in items if isinstance(i, Hyperlink)}
     assert links["A1"].value == "target='https://example.com/a'"
@@ -200,8 +212,8 @@ def test_number_format_item_skips_general(tmp_path: Path):
     wb, ws = _new_sheet()
     ws["A1"] = 1
     ws["B1"] = 0.5
-    ws["B1"].number_format = "0.00%"
-    ws["C1"].number_format = "yyyy-mm-dd"
+    _cell(ws, "B1").number_format = "0.00%"
+    _cell(ws, "C1").number_format = "yyyy-mm-dd"
     items = _items(_save(wb, tmp_path / "format.xlsx"))
     formats = [i for i in items if isinstance(i, NumberFormat)]
     assert NumberFormat(sheet="Data", key="B1", value="'0.00%'", row=1, column=2) in formats
@@ -212,11 +224,11 @@ def test_number_format_item_skips_general(tmp_path: Path):
 def test_number_format_item_skips_locale_tagged_general(tmp_path: Path):
     wb, ws = _new_sheet()
     ws["A1"] = 1
-    ws["A1"].number_format = "[$-1009]General"
+    _cell(ws, "A1").number_format = "[$-1009]General"
     ws["B1"] = 2
-    ws["B1"].number_format = "[$-409]mmmm d"
+    _cell(ws, "B1").number_format = "[$-409]mmmm d"
     ws["C1"] = 3
-    ws["C1"].number_format = "[$€-407]General"
+    _cell(ws, "C1").number_format = "[$€-407]General"
     items = _items(_save(wb, tmp_path / "format.xlsx"))
     formats = {i.key: i.value for i in items if isinstance(i, NumberFormat)}
     assert formats == {"B1": "'[$-409]mmmm d'", "C1": "'[$€-407]General'"}

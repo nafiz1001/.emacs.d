@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["openpyxl"]
 # ///
-"""Compare two Excel workbooks and print the changes as JSON Lines, for `xlsx-diff.el`.
+"""Compare two Excel workbooks and print the changes as JSON Lines.
 
 Usage: `xlsx_diff.py OLD NEW`. Each output line is one JSON object, one change. Unchanged items
 do not appear. The fields of a change are:
@@ -26,7 +26,7 @@ Rows are aligned before the comparison (see `align_rows`), so an inserted or del
 To add a kind of item, add a subclass of `Item` (or of `CellValueItem` for a part of a cell) and
 an extractor, and put the extractor in `SHEET_EXTRACTORS` or `WORKBOOK_EXTRACTORS`.
 
-Tests: lisp/xlsx-diff/test_xlsx_diff.py.
+Tests: test_xlsx_diff.py (same folder).
 """
 import argparse
 import difflib
@@ -124,7 +124,7 @@ class Merge(Item):
     kind: ClassVar[str] = "merge"
 
 
-# Tests of the kinds below: lisp/xlsx-diff/test_xlsx_diff.py.
+# Tests of the kinds below: test_xlsx_diff.py (same folder).
 @dataclass(frozen=True)
 class Comment(CellValueItem):
     """The comment (note) of a cell. The key is the coordinate."""
@@ -214,7 +214,7 @@ def _format_value(value: object) -> str:
 
 def _sorted_names(names: Iterable[DefinedName]) -> list[DefinedName]:
     """Sort defined names alphabetically so that their internal order never shows as a change."""
-    return sorted(names, key=lambda n: n.name)
+    return sorted(names, key=lambda n: cast(str, n.name))
 
 
 def _find_header_row(ws: Worksheet) -> int | None:
@@ -328,7 +328,7 @@ def _is_default_number_format(number_format: str) -> bool:
     return untagged == _DEFAULT_NUMBER_FORMAT
 
 
-# Tests: lisp/xlsx-diff/test_xlsx_diff.py.
+# Tests: test_xlsx_diff.py (same folder).
 def extract_number_formats(ws: Worksheet) -> list[Item]:
     """Return a `NumberFormat` for each cell with a format other than `General`, row by row."""
     return [
@@ -375,7 +375,7 @@ def extract_conditional_formats(ws: Worksheet) -> list[Item]:
     """
     formats: list[Item] = []
     for formatting in ws.conditional_formatting:
-        rules = sorted(cast(Iterable[Rule], formatting.rules), key=lambda rule: rule.priority)
+        rules = sorted(cast(Iterable[Rule], formatting.rules), key=lambda rule: cast(int, rule.priority))
         value = "; ".join(_format_rule(rule) for rule in rules)
         formats.append(ConditionalFormat(sheet=ws.title, key=str(cast(object, formatting.sqref)), value=value))
     return formats
@@ -397,13 +397,13 @@ def extract_tables(ws: Worksheet) -> list[Item]:
 def extract_sheet_names(ws: Worksheet) -> list[Item]:
     """Return a `Name` for each defined name of the sheet, sorted by name."""
     names = cast(dict[str, DefinedName], ws.defined_names)
-    return [Name(sheet=ws.title, key=n.name, value=_format_name(n)) for n in _sorted_names(names.values())]
+    return [Name(sheet=ws.title, key=cast(str, n.name), value=_format_name(n)) for n in _sorted_names(names.values())]
 
 
 def extract_workbook_names(wb: Workbook) -> list[Item]:
     """Return a `Name` for each workbook-level defined name, sorted by name."""
     names = cast(dict[str, DefinedName], wb.defined_names)
-    return [Name(sheet=None, key=n.name, value=_format_name(n)) for n in _sorted_names(names.values())]
+    return [Name(sheet=None, key=cast(str, n.name), value=_format_name(n)) for n in _sorted_names(names.values())]
 
 
 SHEET_EXTRACTORS: list[Callable[[Worksheet], Iterable[Item]]] = [
@@ -477,6 +477,15 @@ def _load(path: str) -> Workbook:
         return load_workbook(path, data_only=False)
     except Exception as e:
         raise WorkbookError(f"cannot read {path}: {e}") from e
+
+
+def worksheets_of(wb: Workbook) -> list[Worksheet]:
+    """Return the worksheets of a workbook that `load_workbook` read without `read_only`.
+
+    The openpyxl stubs type `wb.worksheets` with the read-only and write-only sheet classes too.
+    A workbook loaded without `read_only` has only `Worksheet`, so the filter removes nothing.
+    """
+    return [ws for ws in wb.worksheets if isinstance(ws, Worksheet)]
 
 
 def _row_signatures(ws: Worksheet) -> list[tuple[tuple[int, str], ...]]:
@@ -706,8 +715,8 @@ def compare_workbooks(old_path: str, new_path: str) -> Iterator[Change]:
     """
     old_wb = _load(old_path)
     new_wb = _load(new_path)
-    old_sheets = {ws.title: ws for ws in old_wb.worksheets}
-    new_sheets = {ws.title: ws for ws in new_wb.worksheets}
+    old_sheets = {ws.title: ws for ws in worksheets_of(old_wb)}
+    new_sheets = {ws.title: ws for ws in worksheets_of(new_wb)}
     titles = list(new_sheets) + [title for title in old_sheets if title not in new_sheets]
     for title in titles:
         yield from _compare_sheet(title, old_sheets.get(title), new_sheets.get(title))
