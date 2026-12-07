@@ -601,6 +601,66 @@ A nil value becomes a JSON null."
     (should-error (xlsx-diff--tool-command nil "/w/a.xlsx" "/w/b.xlsx")
                   :type 'user-error)))
 
+;;;; LibreOffice Calc
+
+(ert-deftest xlsx-diff-test-calc-command ()
+  (should (equal '("/p/python3" "/s/c.py" "--soffice" "/o/soffice"
+                   "/w/a.xlsx" "/w/b.xlsx")
+                 (xlsx-diff-calc-command "/p/python3" "/s/c.py" "/o/soffice"
+                                         "/w/a.xlsx" "/w/b.xlsx"))))
+
+(ert-deftest xlsx-diff-test-calc-script-exists ()
+  (should (equal "xlsx_calc_compare.py"
+                 (file-name-nondirectory xlsx-diff--calc-script)))
+  (should (file-exists-p xlsx-diff--calc-script)))
+
+(defun xlsx-diff-tests--make-executable (file)
+  "Create FILE as an empty executable file."
+  (write-region "" nil file nil 'silent)
+  (set-file-modes file #o755))
+
+(ert-deftest xlsx-diff-test-calc-python-next-to-soffice ()
+  (let* ((program-dir (make-temp-file "xlsx-diff-lo" t))
+         (soffice (expand-file-name "soffice" program-dir))
+         (python (expand-file-name "python" program-dir))
+         (xlsx-diff-uno-python nil))
+    (unwind-protect
+        (progn
+          (xlsx-diff-tests--make-executable soffice)
+          (xlsx-diff-tests--make-executable python)
+          (should (equal python (xlsx-diff--calc-python soffice))))
+      (delete-directory program-dir t))))
+
+(ert-deftest xlsx-diff-test-calc-python-falls-back-to-python3 ()
+  (let* ((program-dir (make-temp-file "xlsx-diff-lo" t))
+         (soffice (expand-file-name "soffice" program-dir))
+         (xlsx-diff-uno-python nil))
+    (unwind-protect
+        (progn
+          (xlsx-diff-tests--make-executable soffice)
+          (cl-letf (((symbol-function 'executable-find)
+                     (lambda (program &optional _remote)
+                       (concat "/bin/" program))))
+            (should (equal "/bin/python3" (xlsx-diff--calc-python soffice))))
+          (cl-letf (((symbol-function 'executable-find)
+                     (lambda (_program &optional _remote) nil)))
+            (should-error (xlsx-diff--calc-python soffice) :type 'user-error)))
+      (delete-directory program-dir t))))
+
+(ert-deftest xlsx-diff-test-calc-python-option-wins ()
+  (let ((xlsx-diff-uno-python "/opt/lo/python"))
+    (should (equal "/opt/lo/python" (xlsx-diff--calc-python "/no/such/soffice")))))
+
+(ert-deftest xlsx-diff-test-soffice-missing ()
+  (let ((xlsx-diff-soffice-program nil))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (_program &optional _remote) nil)))
+      (should-error (xlsx-diff--soffice) :type 'user-error))))
+
+(ert-deftest xlsx-diff-test-open-in-calc-needs-a-comparison ()
+  (with-temp-buffer
+    (should-error (xlsx-diff-open-in-calc) :type 'user-error)))
+
 (provide 'xlsx-diff-tests)
 
 ;;; xlsx-diff-tests.el ends here

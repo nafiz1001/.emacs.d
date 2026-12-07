@@ -1,0 +1,124 @@
+"""Open two Excel workbooks in LibreOffice Calc with Compare Document, for `xlsx-diff.el`.
+
+Usage: `xlsx_calc_compare.py --soffice SOFFICE OLD NEW`. The script starts LibreOffice (or uses the
+instance that runs), opens NEW as an untitled copy and runs Edit > Track Changes > Compare Document
+against OLD. Calc then shows the changes from OLD to NEW as tracked changes. The script exits after
+the compare and leaves LibreOffice open.
+
+Run it with the Python of LibreOffice: the one that can `import uno`. On a Linux distribution this is
+usually the system `python3` with the `python3-uno` package. On Windows and macOS it is the `python`
+in the LibreOffice installation.
+
+Exit status: 0 on success, 1 if LibreOffice does not answer or the compare fails, 2 if `uno` is
+missing.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+try:
+    import uno
+    from com.sun.star.beans import PropertyValue
+    from com.sun.star.connection import NoConnectException
+except ImportError:
+    print(
+        "cannot import uno: install python3-uno, "
+        + "or set xlsx-diff-uno-python to the Python of LibreOffice",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+_CONNECT_TIMEOUT_SECONDS = 30.0
+_CONNECT_RETRY_SECONDS = 0.5
+
+
+def _property(name, value):
+    prop = PropertyValue()
+    prop.Name = name
+    prop.Value = value
+    return prop
+
+
+def _file_url(path):
+    absolute = os.path.abspath(path)
+    return uno.systemPathToFileUrl(absolute)
+
+
+def compare_in_calc(desktop, context, old_path, new_path):
+    """Open NEW_PATH as an untitled document and compare it with OLD_PATH.
+
+    Return the document. It stays open with the changes as tracked changes.
+    """
+    new_url = _file_url(new_path)
+    old_url = _file_url(old_path)
+    # As a template, the document is untitled, so Save does not overwrite NEW or a temporary
+    # Git blob.
+    load_args = (_property("AsTemplate", True),)
+    document = desktop.loadComponentFromURL(new_url, "_blank", 0, load_args)
+    if document is None:
+        raise RuntimeError(f"LibreOffice cannot open {new_path}")
+    frame = document.getCurrentController().getFrame()
+    smgr = context.getServiceManager()
+    dispatcher = smgr.createInstanceWithContext("com.sun.star.frame.DispatchHelper", context)
+    compare_args = (_property("URL", old_url),)
+    dispatcher.executeDispatch(frame, ".uno:CompareDocuments", "", 0, compare_args)
+    return document
+
+
+def _start_office(soffice, pipe_name):
+    accept = f"--accept=pipe,name={pipe_name};urp;"
+    # If LibreOffice already runs, this process gives the accept string to it and exits.
+    # Else it becomes LibreOffice, so it must not end with this script.
+    _ = subprocess.Popen(
+        [soffice, accept, "--norestore", "--nologo"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
+    )
+
+
+def _connect(pipe_name):
+    """Return the component context of the office at PIPE_NAME, or None after the timeout."""
+    local_context = uno.getComponentContext()
+    resolver = local_context.getServiceManager().createInstanceWithContext(
+        "com.sun.star.bridge.UnoUrlResolver", local_context
+    )
+    url = f"uno:pipe,name={pipe_name};urp;StarOffice.ComponentContext"
+    deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
+    while True:
+        try:
+            return resolver.resolve(url)
+        except NoConnectException:
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(_CONNECT_RETRY_SECONDS)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare two workbooks in LibreOffice Calc.")
+    _ = parser.add_argument("--soffice", required=True, help="the soffice program")
+    _ = parser.add_argument("old", help="the old workbook")
+    _ = parser.add_argument("new", help="the new workbook")
+    args = parser.parse_args()
+
+    pipe_name = f"xlsx_diff_{os.getpid()}"
+    _start_office(args.soffice, pipe_name)
+    context = _connect(pipe_name)
+    if context is None:
+        print(f"LibreOffice did not answer within {_CONNECT_TIMEOUT_SECONDS:.0f} s", file=sys.stderr)
+        return 1
+    smgr = context.getServiceManager()
+    desktop = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", context)
+    try:
+        _ = compare_in_calc(desktop, context, args.old, args.new)
+    except Exception as error:  # A UNO exception has no common Python base class.
+        print(f"Compare Document failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

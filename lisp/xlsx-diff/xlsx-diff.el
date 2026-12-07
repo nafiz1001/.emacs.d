@@ -40,6 +40,16 @@
 ;;   `xlsx-diff-files'          compare two files.
 ;;   `xlsx-diff-file-revisions' compare one file at two Git revisions.
 ;;   `xlsx-diff-magit-dwim'     compare the file at point in a Magit buffer.
+;;   `xlsx-diff-open-in-calc'   (`c' in the report) open the comparison
+;;                              in LibreOffice Calc.
+;;
+;; `xlsx-diff-open-in-calc' runs `xlsx_calc_compare.py' (next to this
+;; file) with the Python of LibreOffice, which can import `uno'.  Calc
+;; opens the new workbook as an untitled copy and runs Compare Document
+;; against the old one, so the changes show as tracked changes.  On a
+;; Linux distribution, install `python3-uno'.  Set
+;; `xlsx-diff-soffice-program' or `xlsx-diff-uno-python' if the search
+;; does not find the right program.
 ;;
 ;; Run the tests of the Model with:
 ;;   emacs -Q --batch -L lisp/xlsx-diff -l lisp/xlsx-diff/xlsx-diff-tests.el \
@@ -411,6 +421,13 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
          (append uv-run script-arguments)))
       (t (error "Unknown environment status: %S" env-status)))))
 
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff-calc-command (python script soffice old-path new-path)
+  "Return the argument list that opens OLD-PATH and NEW-PATH in Calc.
+PYTHON is a Python that imports `uno'.  SCRIPT opens NEW-PATH in
+LibreOffice Calc with SOFFICE and compares it with OLD-PATH."
+  (list python script "--soffice" soffice old-path new-path))
+
 ;;;; View
 
 (defface xlsx-diff-added
@@ -593,6 +610,22 @@ changes the axis of one buffer."
                                                      default-directory))))
     (expand-file-name "xlsx_diff.py" package-directory))
   "File name of the Python tool that compares two workbooks and prints JSON Lines.")
+
+(defconst xlsx-diff--calc-script
+  (let ((package-directory (file-name-directory xlsx-diff--script)))
+    (expand-file-name "xlsx_calc_compare.py" package-directory))
+  "File name of the Python-UNO script that compares two workbooks in Calc.")
+
+(defcustom xlsx-diff-soffice-program nil
+  "The LibreOffice program for `xlsx-diff-open-in-calc', or nil.
+If nil, search `soffice', then `libreoffice', in `exec-path'."
+  :type '(choice (const :tag "Search exec-path" nil) file))
+
+(defcustom xlsx-diff-uno-python nil
+  "The Python that can import `uno', for `xlsx-diff-open-in-calc', or nil.
+If nil, use the Python in the directory of the LibreOffice program, or
+`python3' in `exec-path'."
+  :type '(choice (const :tag "Search" nil) file))
 
 (defconst xlsx-diff--root
   (let* ((package-directory (file-name-directory xlsx-diff--script))
@@ -861,6 +894,7 @@ This does not run the tool again.  Point stays on the same change."
   "p" #'xlsx-diff-previous-change
   "TAB" #'xlsx-diff-toggle-fold
   "o" #'xlsx-diff-toggle-grouping
+  "c" #'xlsx-diff-open-in-calc
   "g" #'xlsx-diff-refresh)
 
 (define-derived-mode xlsx-diff-mode special-mode "XLSX-Diff"
@@ -898,6 +932,90 @@ Group the cell changes on AXIS, `row' or `column'."
       (setq xlsx-diff--changes changes)
       (xlsx-diff--redraw axis))
     (pop-to-buffer buffer)))
+
+;;;;; LibreOffice Calc
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--soffice ()
+  "Return the LibreOffice program.
+Signal a `user-error' if there is none."
+  (or xlsx-diff-soffice-program
+      (executable-find "soffice")
+      (executable-find "libreoffice")
+      (user-error "Cannot find LibreOffice (soffice); install it or set `xlsx-diff-soffice-program'")))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--calc-python (soffice)
+  "Return the Python that can import `uno' for the LibreOffice program SOFFICE.
+Windows and macOS installations have their own Python near SOFFICE.  A
+Linux distribution package uses the system `python3'.  Signal a
+`user-error' if there is none."
+  (let* ((true-soffice (file-truename soffice))
+         (program-dir (file-name-directory true-soffice))
+         (candidates (list (expand-file-name "python.exe" program-dir)
+                           (expand-file-name "python" program-dir)
+                           (expand-file-name "../Resources/python" program-dir))))
+    (or xlsx-diff-uno-python
+        (cl-find-if #'file-executable-p candidates)
+        (executable-find "python3")
+        (user-error "Cannot find a Python for LibreOffice; set `xlsx-diff-uno-python'"))))
+
+(defun xlsx-diff--calc-sentinel (process _event)
+  "Remove the temporary files of the Calc PROCESS when it ends.
+Show its output if it failed."
+  (unless (process-live-p process)
+    (let ((temp-dir (process-get process 'xlsx-diff-temp-dir))
+          (buffer (process-buffer process))
+          (status (process-exit-status process)))
+      (when (and temp-dir (file-directory-p temp-dir))
+        (delete-directory temp-dir t))
+      (when (buffer-live-p buffer)
+        (unless (eq status 0)
+          (let* ((output (with-current-buffer buffer (buffer-string)))
+                 (errors (string-trim output)))
+            (message "LibreOffice Calc compare failed (status %s): %s" status errors)))
+        (kill-buffer buffer)))))
+
+(defun xlsx-diff--start-calc (old-side new-side temp-dir)
+  "Start the Calc compare of OLD-SIDE with NEW-SIDE, using files in TEMP-DIR.
+Return the process.  Its sentinel removes TEMP-DIR when it ends."
+  (let* ((default-directory temp-dir)
+         (soffice (xlsx-diff--soffice))
+         (python (xlsx-diff--calc-python soffice))
+         (old-path (xlsx-diff--side-path old-side temp-dir 0))
+         (new-path (xlsx-diff--side-path new-side temp-dir 1))
+         (command (xlsx-diff-calc-command python xlsx-diff--calc-script
+                                          soffice old-path new-path))
+         (buffer (generate-new-buffer " *xlsx-diff-calc*"))
+         (process (make-process :name "xlsx-diff-calc"
+                                :buffer buffer
+                                :command command
+                                :connection-type 'pipe
+                                :sentinel #'xlsx-diff--calc-sentinel)))
+    (process-put process 'xlsx-diff-temp-dir temp-dir)
+    process))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff-open-in-calc ()
+  "Open the comparison of this buffer in LibreOffice Calc.
+Calc opens the new workbook as an untitled copy and compares it with the
+old one (Edit > Track Changes > Compare Document), so the changes show
+as tracked changes.  The command runs in the background."
+  (interactive)
+  (unless xlsx-diff--request
+    (user-error "This buffer has no comparison"))
+  (let ((old-side (car xlsx-diff--request))
+        (new-side (cdr xlsx-diff--request))
+        (temp-dir (make-temp-file "xlsx-diff-calc" t)))
+    ;; The sentinel removes TEMP-DIR only after a start.
+    (condition-case err
+        (xlsx-diff--start-calc old-side new-side temp-dir)
+      (error
+       (delete-directory temp-dir t)
+       (let ((symbol (car err))
+             (data (cdr err)))
+         (signal symbol data))))
+    (message "Opening the comparison in LibreOffice Calc...")))
 
 ;;;;; Commands
 
