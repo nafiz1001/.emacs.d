@@ -11,6 +11,7 @@ do not appear. The fields of a change are:
   row that exists on one side only.
 - `sheet`: the sheet title, `null` for a workbook-level item.
 - `key`: the key of the item in the new workbook, or in the old workbook if it is `removed`.
+  A removed cell kind in a row that has a partner row takes the coordinate in the partner row.
   For a cell kind it is the coordinate. For a `row` change it is the row number.
 - `old_key`: the key in the old workbook, only if it differs from `key` (the row moved), else `null`.
 - `row`, `column`: the position of `key`, as numbers. `null` for a kind that has no cell position.
@@ -627,12 +628,15 @@ def _compare_cells(
         new_id = (old.kind, new_row, old.column)
         new = new_by_id.get(new_id)
         if new is None:
+            # Key the removal by the new row, so it groups with the other changes of the same row.
+            new_key = f"{get_column_letter(old.column)}{new_row}"
             yield Change(
                 type="removed",
                 kind=old.kind,
                 sheet=sheet,
-                key=old.key,
-                row=old.row,
+                key=new_key,
+                old_key=old.key if old.key != new_key else None,
+                row=new_row,
                 column=old.column,
                 old=old.value,
                 old_header=_header_of(old),

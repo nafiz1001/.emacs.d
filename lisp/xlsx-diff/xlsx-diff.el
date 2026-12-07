@@ -75,7 +75,8 @@ TYPE is `added', `removed' or `changed'.  KIND is the symbol of the
 `kind' field of the tool, such as `cell', `row', `merge' or `name'.
 SHEET is the sheet title, or nil for a workbook-level change.  KEY
 identifies the item inside its sheet: in the new workbook, or in the old
-one if TYPE is `removed'.  OLD-KEY is the key in the old workbook if the
+one if TYPE is `removed'.  A removed cell part in a row that moved takes
+the coordinate of the row in the new workbook.  OLD-KEY is the key in the old workbook if the
 item moved, else nil.  ROW and COLUMN are the numbers of the cell of KEY,
 or nil for a kind without a cell (a `row' change has a ROW only).  OLD
 and NEW are the text values on each side, or nil.  OLD-HEADER and

@@ -425,6 +425,17 @@ def test_compare_shifted_row_with_changed_cell_has_old_key(tmp_path: Path):
     assert (cell.old, cell.new) == ("3", "4")
 
 
+def test_compare_removed_cell_in_shifted_row_uses_new_row(tmp_path: Path):
+    old = _rows_workbook(tmp_path / "old.xlsx", [["h1", "h2", "h3"], ["a", 1, "p"], ["b", 2, "q"]])
+    new = _rows_workbook(tmp_path / "new.xlsx", [["h1", "h2", "h3"], ["x", 9, "z"], ["a", 1, "p"], ["b", None, "Q"]])
+    changes = _changes(old, new)
+    cells = [c for c in changes if c.kind == "cell"]
+    assert [(c.type, c.key, c.old_key, c.row) for c in cells] == [
+        ("removed", "B4", "B3", 4),
+        ("changed", "C4", "C3", 4),
+    ]
+
+
 def test_compare_comment_follows_its_aligned_row(tmp_path: Path):
     def make(path: Path, rows: list[list[object]], note: str) -> str:
         wb, ws = _new_sheet()
