@@ -31,6 +31,7 @@ Tests: lisp/xlsx-diff/test_xlsx_diff.py.
 import argparse
 import difflib
 import json
+import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -52,6 +53,8 @@ from openpyxl.worksheet.worksheet import Worksheet
 _HEADER_SCAN_ROWS = 20
 _MIN_HEADER_CELLS = 3
 _DEFAULT_NUMBER_FORMAT = "General"
+# A locale-only tag at the start of a number format: `[$-` and a hex LCID, with no currency symbol.
+_LOCALE_TAG = re.compile(r"^\[\$-[0-9A-Fa-f]+\]")
 
 ROW_KIND = "row"
 
@@ -138,7 +141,7 @@ class Hyperlink(CellValueItem):
 
 @dataclass(frozen=True)
 class NumberFormat(CellValueItem):
-    """The number format of a cell, if it is not `General`. The key is the coordinate."""
+    """The number format of a cell, if it is not `General` (see `_is_default_number_format`). The key is the coordinate."""
 
     kind: ClassVar[str] = "number-format"
 
@@ -314,12 +317,24 @@ def extract_hyperlinks(ws: Worksheet) -> list[Item]:
     return hyperlinks
 
 
+def _is_default_number_format(number_format: str) -> bool:
+    """Return whether the format is `General`, with or without a locale tag such as `[$-1009]`.
+
+    Excel adds the locale tag of the editor to the formats it writes. On `General` the tag changes
+    nothing, so a tagged `General` would show as a false change. On other formats, such as dates,
+    the locale changes the text, so they keep the tag.
+    """
+    untagged = _LOCALE_TAG.sub("", number_format, count=1)
+    return untagged == _DEFAULT_NUMBER_FORMAT
+
+
+# Tests: lisp/xlsx-diff/test_xlsx_diff.py.
 def extract_number_formats(ws: Worksheet) -> list[Item]:
     """Return a `NumberFormat` for each cell with a format other than `General`, row by row."""
     return [
         NumberFormat(sheet=ws.title, key=key, value=repr(cell.number_format), row=row, column=column)
         for key, row, column, cell in _cells(ws)
-        if cell.number_format != _DEFAULT_NUMBER_FORMAT
+        if not _is_default_number_format(cell.number_format)
     ]
 
 

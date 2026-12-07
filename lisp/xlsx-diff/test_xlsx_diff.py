@@ -209,6 +209,19 @@ def test_number_format_item_skips_general(tmp_path: Path):
     assert not any(i.key == "A1" for i in formats)
 
 
+def test_number_format_item_skips_locale_tagged_general(tmp_path: Path):
+    wb, ws = _new_sheet()
+    ws["A1"] = 1
+    ws["A1"].number_format = "[$-1009]General"
+    ws["B1"] = 2
+    ws["B1"].number_format = "[$-409]mmmm d"
+    ws["C1"] = 3
+    ws["C1"].number_format = "[$€-407]General"
+    items = _items(_save(wb, tmp_path / "format.xlsx"))
+    formats = {i.key: i.value for i in items if isinstance(i, NumberFormat)}
+    assert formats == {"B1": "'[$-409]mmmm d'", "C1": "'[$€-407]General'"}
+
+
 class _RuleSink(Protocol):
     """The part of openpyxl's `ConditionalFormattingList` that the tests use. Its stub has no types."""
 
