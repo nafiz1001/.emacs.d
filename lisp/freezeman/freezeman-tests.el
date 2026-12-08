@@ -858,6 +858,7 @@ their command."
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "p" freezeman-podman)
                    (freezeman "t" freezeman-pytest)
+                   (freezeman-pytest "a" freezeman-pytest-all)
                    (freezeman-pytest "f" freezeman-pytest-file)
                    (freezeman-pytest "c" freezeman-pytest-class)
                    (freezeman-pytest "m" freezeman-pytest-function)
@@ -1292,6 +1293,16 @@ Fail if the Python grammar is missing."
           (should (equal (last words 10)
                          (freezeman-tests--pytest-tail
                           backend (concat path "::test_async")))))))))
+
+(ert-deftest freezeman-tests-pytest-all ()
+  "All the tests run from a buffer with no file, with no node id."
+  (freezeman-tests--with-pytest-dry-run
+    (with-temp-buffer
+      (let ((words (freezeman-pytest-all '("-x"))))
+        (should (equal (car words) "podman-compose"))
+        (should (equal (last words 9)
+                       (list "exec" "-T" "--workdir" backend "dev"
+                             "python" "-m" "pytest" "-x")))))))
 
 (ert-deftest freezeman-tests-pytest-outside-backend ()
   "A file outside backend/ has no tests to run."

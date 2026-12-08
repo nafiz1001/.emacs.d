@@ -29,8 +29,9 @@
 ;;   `freezeman' opens it.
 ;; - `freezeman-pytest': a transient menu that runs the backend tests
 ;;   with pytest, in a compilation buffer "*freezeman pytest*".  It runs
-;;   the file of the buffer, the test class at point or the test method
-;;   or function at point.  t in `freezeman' opens it.  The commands at
+;;   all the backend tests, the file of the buffer, the test class at
+;;   point or the test method or function at point.  t in `freezeman'
+;;   opens it.  The commands at
 ;;   point need the tree-sitter parser of Python (`python-ts-mode').
 ;;
 ;; All of them, but the menus, run in the `dev' container of
@@ -516,9 +517,10 @@ after them.  The scopes inside that `def' are not tests.  Signal
 (defun freezeman--pytest-command (stack backend flags node-id)
   "Return the command that runs pytest on NODE-ID in `dev' of STACK.
 BACKEND is the directory of pytest.ini in the container.  FLAGS are the
-flags of pytest."
+flags of pytest.  If NODE-ID is nil, pytest runs all the tests that
+pytest.ini finds."
   (let* ((head (list "python" "-m" "pytest"))
-         (tail (list node-id))
+         (tail (and node-id (list node-id)))
          (words (append head flags tail)))
     (podman-runner-exec stack :service "dev" :tty nil
                         :container-workdir backend :command words)))
@@ -1336,14 +1338,17 @@ relative to BACKEND.  Signal a `user-error' if there is no such test."
 
 (defun freezeman--pytest-run (level flags)
   "Run pytest with FLAGS in `dev' on the test at LEVEL of this buffer.
-LEVEL is `file', `class' or `function'.  In a dry run, start nothing and
-return the list of words."
+LEVEL is `all', `file', `class' or `function'.  At `all', run all the
+backend tests, from any buffer of the checkout.  In a dry run, start
+nothing and return the list of words."
   (let* ((root (freezeman--root))
          (backend (expand-file-name "backend/" root)))
-    (unless (and buffer-file-name
-                 (file-in-directory-p buffer-file-name backend))
+    (unless (or (eq level 'all)
+                (and buffer-file-name
+                     (file-in-directory-p buffer-file-name backend)))
       (user-error "This buffer does not visit a file in %s" backend))
-    (let* ((node-id (freezeman--pytest-node-id level backend))
+    (let* ((node-id (unless (eq level 'all)
+                      (freezeman--pytest-node-id level backend)))
            (stack (freezeman--current-dev-stack root))
            ;; The checkout has the same path in `dev'.
            (container-backend (directory-file-name backend))
@@ -1352,7 +1357,7 @@ return the list of words."
       (if freezeman-podman-dry-run
           (podman-runner-dry-run command :detail "(dev)")
         (freezeman--ensure-dev root)
-        (let ((headline (format "(dev) %s" node-id))
+        (let ((headline (format "(dev) %s" (or node-id "all tests")))
               (command-line (podman-runner-shell-command command))
               ;; pytest prints the file names relative to backend/.  So
               ;; compilation-mode finds them from there.
@@ -1387,6 +1392,15 @@ return the list of words."
    (let ((flags (transient-args 'freezeman-pytest)))
      (list flags)))
   (freezeman--pytest-run 'function flags))
+
+;; lisp/freezeman/freezeman-tests.el tests this command.
+;;;###autoload
+(defun freezeman-pytest-all (flags)
+  "Run pytest with FLAGS in `dev' on all the backend tests."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-run 'all flags))
 
 ;;;;; Compose commands
 
@@ -1710,6 +1724,7 @@ the application its development settings after it."
    ("-r" "Reuse the test database" "--reuse-db")
    ("-n" "Parallel (pytest-xdist)" "--numprocesses=auto")]
   ["Run"
+   ("a" "All tests" freezeman-pytest-all)
    ("f" "File of the buffer" freezeman-pytest-file)
    ("c" "Class at point" freezeman-pytest-class)
    ("m" "Method or function at point" freezeman-pytest-function)])
