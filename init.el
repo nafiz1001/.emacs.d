@@ -190,14 +190,36 @@
   (completions-sort 'historical)
   (completion-ignore-case t)
   (read-buffer-completion-ignore-case t)
-  (read-file-name-completion-ignore-case t))
+  (read-file-name-completion-ignore-case t)
+  :config
+  ;; SPC runs `minibuffer-complete-word', so a prompt such as
+  ;; `project-find-file' cannot take the space between orderless terms.
+  ;; Without the binding, SPC inserts a space.
+  (keymap-unset minibuffer-local-completion-map "SPC" t))
+
+;; Completion style that matches space-separated terms in any order.
+(use-package orderless
+  :ensure t)
 
 ;; Completion UI in the minibuffer (Fido).
 (use-package icomplete
   :ensure nil
+  :preface
+  (defun my/fido-use-orderless ()
+    "Use orderless, then flex, in a minibuffer that fido set up.
+`icomplete--fido-mode-setup' sets `completion-styles' and
+`completion-category-defaults' to flex in the minibuffer.  Category
+defaults win over `completion-styles', so clear them too."
+    (when (and fido-mode icomplete-mode)
+      (setq-local completion-styles '(orderless flex)
+                  completion-category-defaults nil)))
   :custom
-  ;; icomplete with flex matching.
-  (fido-mode t))
+  ;; icomplete with orderless matching, flex as fallback.
+  (fido-mode t)
+  :config
+  ;; `icomplete-minibuffer-setup' runs this hook after
+  ;; `icomplete--fido-mode-setup', so these values replace fido's flex.
+  (add-hook 'icomplete-minibuffer-setup-hook #'my/fido-use-orderless))
 
 ;;; Files
 
