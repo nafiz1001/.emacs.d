@@ -22,9 +22,12 @@ import sys
 import time
 from typing import TYPE_CHECKING, cast
 
-# Only for the casts: the types-unopy stubs type `uno.getComponentContext()` as Any.
+# Only for annotations and casts: the types-unopy stubs type `uno.getComponentContext()` as Any and
+# service instances as XInterface.
 if TYPE_CHECKING:
     from com.sun.star.bridge import XUnoUrlResolver
+    from com.sun.star.frame import XComponentLoader, XDispatchHelper, XDispatchProvider, XModel
+    from com.sun.star.lang import XComponent
     from com.sun.star.uno import XComponentContext
 
 
@@ -85,19 +88,27 @@ _CONNECT_TIMEOUT_SECONDS = 30.0
 _CONNECT_RETRY_SECONDS = 0.5
 
 
-def _property(name, value):
+class _Arguments(argparse.Namespace):
+    soffice: str = ""
+    old: str = ""
+    new: str = ""
+
+
+def _property(name: str, value: object) -> PropertyValue:
     prop = PropertyValue()
     prop.Name = name
     prop.Value = value
     return prop
 
 
-def _file_url(path):
+def _file_url(path: str) -> str:
     absolute = os.path.abspath(path)
     return uno.systemPathToFileUrl(absolute)
 
 
-def compare_in_calc(desktop, context, old_path, new_path):
+def compare_in_calc(
+    desktop: "XComponentLoader", context: "XComponentContext", old_path: str, new_path: str
+) -> "XModel":
     """Open NEW_PATH as an untitled document and compare it with OLD_PATH.
 
     Return the document. It stays open with the changes as tracked changes.
@@ -107,18 +118,28 @@ def compare_in_calc(desktop, context, old_path, new_path):
     # As a template, the document is untitled, so Save does not overwrite NEW or a temporary
     # Git blob.
     load_args = (_property("AsTemplate", True),)
-    document = desktop.loadComponentFromURL(new_url, "_blank", 0, load_args)
-    if document is None:
+    # pyuno gives None for a null reference. The stub omits None.
+    component = cast(
+        "XComponent | None", desktop.loadComponentFromURL(new_url, "_blank", 0, load_args)
+    )
+    if component is None:
         raise RuntimeError(f"LibreOffice cannot open {new_path}")
-    frame = document.getCurrentController().getFrame()
+    # A Calc document implements XModel.
+    document = cast("XModel", component)
+    # The Frame service implements XDispatchProvider. The XFrame interface does not inherit it.
+    frame = cast("XDispatchProvider", cast(object, document.getCurrentController().getFrame()))
     smgr = context.getServiceManager()
-    dispatcher = smgr.createInstanceWithContext("com.sun.star.frame.DispatchHelper", context)
+    # The factory returns the base XInterface. The service implements XDispatchHelper.
+    dispatcher = cast(
+        "XDispatchHelper",
+        smgr.createInstanceWithContext("com.sun.star.frame.DispatchHelper", context),
+    )
     compare_args = (_property("URL", old_url),)
     dispatcher.executeDispatch(frame, ".uno:CompareDocuments", "", 0, compare_args)
     return document
 
 
-def _start_office(soffice, pipe_name):
+def _start_office(soffice: str, pipe_name: str) -> None:
     accept = f"--accept=pipe,name={pipe_name};urp;"
     # If LibreOffice already runs, this process gives the accept string to it and exits.
     # Else it becomes LibreOffice, so it must not end with this script.
@@ -131,7 +152,7 @@ def _start_office(soffice, pipe_name):
     )
 
 
-def _connect(pipe_name):
+def _connect(pipe_name: str) -> "XComponentContext | None":
     """Return the component context of the office at PIPE_NAME, or None after the timeout."""
     local_context = cast("XComponentContext", cast(object, uno.getComponentContext()))
     # The factory returns the base XInterface. The service implements XUnoUrlResolver.
@@ -153,12 +174,12 @@ def _connect(pipe_name):
             time.sleep(_CONNECT_RETRY_SECONDS)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Compare two workbooks in LibreOffice Calc.")
     _ = parser.add_argument("--soffice", required=True, help="the soffice program")
     _ = parser.add_argument("old", help="the old workbook")
     _ = parser.add_argument("new", help="the new workbook")
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=_Arguments())
 
     pipe_name = f"xlsx_diff_{os.getpid()}"
     _start_office(args.soffice, pipe_name)
@@ -167,7 +188,10 @@ def main():
         print(f"LibreOffice did not answer within {_CONNECT_TIMEOUT_SECONDS:.0f} s", file=sys.stderr)
         return 1
     smgr = context.getServiceManager()
-    desktop = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", context)
+    # The Desktop service implements XDesktop2, which inherits XComponentLoader.
+    desktop = cast(
+        "XComponentLoader", smgr.createInstanceWithContext("com.sun.star.frame.Desktop", context)
+    )
     try:
         _ = compare_in_calc(desktop, context, args.old, args.new)
     except Exception as error:  # A UNO exception has no common Python base class.

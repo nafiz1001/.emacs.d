@@ -53,7 +53,7 @@ def _cell(ws: Worksheet, coordinate: str) -> XlCell:
 
     The openpyxl stubs type `ws[...]` with the tuple of a range too, which has no cell attributes.
     """
-    cell = ws[coordinate]
+    cell = cast(object, ws[coordinate])
     assert isinstance(cell, XlCell)
     return cell
 

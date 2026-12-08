@@ -214,7 +214,7 @@ def _format_value(value: object) -> str:
 
 def _sorted_names(names: Iterable[DefinedName]) -> list[DefinedName]:
     """Sort defined names alphabetically so that their internal order never shows as a change."""
-    return sorted(names, key=lambda n: cast(str, n.name))
+    return sorted(names, key=lambda n: n.name)
 
 
 def _find_header_row(ws: Worksheet) -> int | None:
@@ -375,7 +375,7 @@ def extract_conditional_formats(ws: Worksheet) -> list[Item]:
     """
     formats: list[Item] = []
     for formatting in ws.conditional_formatting:
-        rules = sorted(cast(Iterable[Rule], formatting.rules), key=lambda rule: cast(int, rule.priority))
+        rules = sorted(cast(Iterable[Rule], formatting.rules), key=lambda rule: rule.priority)
         value = "; ".join(_format_rule(rule) for rule in rules)
         formats.append(ConditionalFormat(sheet=ws.title, key=str(cast(object, formatting.sqref)), value=value))
     return formats
@@ -397,13 +397,13 @@ def extract_tables(ws: Worksheet) -> list[Item]:
 def extract_sheet_names(ws: Worksheet) -> list[Item]:
     """Return a `Name` for each defined name of the sheet, sorted by name."""
     names = cast(dict[str, DefinedName], ws.defined_names)
-    return [Name(sheet=ws.title, key=cast(str, n.name), value=_format_name(n)) for n in _sorted_names(names.values())]
+    return [Name(sheet=ws.title, key=n.name, value=_format_name(n)) for n in _sorted_names(names.values())]
 
 
 def extract_workbook_names(wb: Workbook) -> list[Item]:
     """Return a `Name` for each workbook-level defined name, sorted by name."""
     names = cast(dict[str, DefinedName], wb.defined_names)
-    return [Name(sheet=None, key=cast(str, n.name), value=_format_name(n)) for n in _sorted_names(names.values())]
+    return [Name(sheet=None, key=n.name, value=_format_name(n)) for n in _sorted_names(names.values())]
 
 
 SHEET_EXTRACTORS: list[Callable[[Worksheet], Iterable[Item]]] = [
@@ -482,10 +482,10 @@ def _load(path: str) -> Workbook:
 def worksheets_of(wb: Workbook) -> list[Worksheet]:
     """Return the worksheets of a workbook that `load_workbook` read without `read_only`.
 
-    The openpyxl stubs type `wb.worksheets` with the read-only and write-only sheet classes too.
-    A workbook loaded without `read_only` has only `Worksheet`, so the filter removes nothing.
+    The openpyxl stubs type `wb.worksheets` as a list of `_WorksheetLike`, a subclass of
+    `Worksheet`. A list of the subclass is not a `list[Worksheet]`, so this returns a new list.
     """
-    return [ws for ws in wb.worksheets if isinstance(ws, Worksheet)]
+    return list(wb.worksheets)
 
 
 def _row_signatures(ws: Worksheet) -> list[tuple[tuple[int, str], ...]]:
