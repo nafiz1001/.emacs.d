@@ -55,6 +55,16 @@
 ;; `xlsx-diff-soffice-program' or `xlsx-diff-uno-python' if the search
 ;; does not find the right program.
 ;;
+;; Emacs puts the program directory of LibreOffice (where the real
+;; `soffice' is) first on PYTHONPATH, so the Python finds `uno.py' there.
+;; It sets URE_BOOTSTRAP to `fundamentalrc' in that directory, if it is
+;; not set, so pyuno knows the office types.  The Nix package of LibreOffice has no Python of its own, so Emacs uses
+;; the Python whose `lib' directory is in the run path of `libpyuno.so'.
+;; The Python must have the minor version that pyuno links.  If it does
+;; not, the script stops with an error that gives both versions.  Then
+;; set `xlsx-diff-uno-python' to a Python of that version.  On Nix, that
+;; is "${pkgs.libreoffice.unwrapped.python}/bin/python3".
+;;
 ;; Run the tests of the Model with:
 ;;   emacs -Q --batch -L lisp/xlsx-diff -l lisp/xlsx-diff/xlsx-diff-tests.el \
 ;;         -f ert-run-tests-batch-and-exit
@@ -157,6 +167,11 @@ A JSON null is nil.  Return nil if LINE is not valid JSON."
   (condition-case nil
       (json-parse-string line :object-type 'plist :null-object nil)
     (error nil)))
+
+;; Host function: Emacs-only.
+(defun xlsx-diff--join-strings (separator strings)
+  "Return STRINGS joined, with SEPARATOR between each two."
+  (string-join strings separator))
 
 ;;;;; Column names
 
@@ -431,6 +446,28 @@ SCRIPT with `python3' of the devshell, nil or `none' runs it with
 PYTHON is a Python that imports `uno'.  SCRIPT opens NEW-PATH in
 LibreOffice Calc with SOFFICE and compares it with OLD-PATH."
   (list python script "--soffice" soffice old-path new-path))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff-calc-pythonpath (program-dir pythonpath separator)
+  "Return a PYTHONPATH value with PROGRAM-DIR first.
+PROGRAM-DIR is the program directory of LibreOffice, which has `uno.py'.
+PYTHONPATH is the current value, or nil.  SEPARATOR goes between two
+directories."
+  (if (or (null pythonpath) (equal pythonpath ""))
+      program-dir
+    (let ((directories (list program-dir pythonpath)))
+      (xlsx-diff--join-strings separator directories))))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff-calc-ure-bootstrap (program-dir ure-bootstrap)
+  "Return the URE_BOOTSTRAP value that names `fundamentalrc' in PROGRAM-DIR.
+PROGRAM-DIR is the program directory of LibreOffice and ends with a
+directory separator.  URE_BOOTSTRAP is the current value, or nil.  If it
+is not empty, return it unchanged."
+  (if (or (null ure-bootstrap) (equal ure-bootstrap ""))
+      (let ((parts (list "vnd.sun.star.pathname:" program-dir "fundamentalrc")))
+        (xlsx-diff--join-strings "" parts))
+    ure-bootstrap))
 
 ;;;; View
 
@@ -949,18 +986,56 @@ Signal a `user-error' if there is none."
       (user-error "Cannot find LibreOffice (soffice); install it or set `xlsx-diff-soffice-program'")))
 
 ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--soffice-program-dir (soffice)
+  "Return the program directory of LibreOffice, where the real SOFFICE is.
+It has `uno.py'.  SOFFICE on `exec-path' is often a symbolic link."
+  (let ((true-soffice (file-truename soffice)))
+    (file-name-directory true-soffice)))
+
+(defconst xlsx-diff--python-lib-dir-regexp
+  "\\(/[^\0:]*/[^/\0:]*python3[^/\0:]*\\)/lib[\0:]"
+  "Regexp for the `lib' directory of a Python in the run path of a library.
+Group 1 is the directory of that Python installation.")
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--pyuno-linked-python (program-dir)
+  "Return the `python3' that pyuno in PROGRAM-DIR links, or nil.
+The Nix package of LibreOffice has no Python of its own.  The run path
+of its `libpyuno.so' gives the `lib' directory of the Python it links,
+and that Python is in the `bin' directory next to it."
+  (let ((library (expand-file-name "libpyuno.so" program-dir))
+        (start 0)
+        (python nil))
+    (when (file-readable-p library)
+      (let ((text (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally library)
+                    (buffer-string))))
+        (while (and (not python)
+                    (string-match xlsx-diff--python-lib-dir-regexp text start))
+          ;; Read the match data first: `expand-file-name' can change it.
+          (let* ((python-dir (match-string 1 text))
+                 (end (match-end 1))
+                 (candidate (expand-file-name "bin/python3" python-dir)))
+            (setq start end)
+            (when (file-executable-p candidate)
+              (setq python candidate))))))
+    python))
+
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
 (defun xlsx-diff--calc-python (soffice)
   "Return the Python that can import `uno' for the LibreOffice program SOFFICE.
-Windows and macOS installations have their own Python near SOFFICE.  A
-Linux distribution package uses the system `python3'.  Signal a
-`user-error' if there is none."
-  (let* ((true-soffice (file-truename soffice))
-         (program-dir (file-name-directory true-soffice))
+Windows and macOS installations have their own Python near SOFFICE.
+The Nix package links the Python that its pyuno names.  A Linux
+distribution package uses `python3'.  Signal a `user-error' if there is
+none."
+  (let* ((program-dir (xlsx-diff--soffice-program-dir soffice))
          (candidates (list (expand-file-name "python.exe" program-dir)
                            (expand-file-name "python" program-dir)
                            (expand-file-name "../Resources/python" program-dir))))
     (or xlsx-diff-uno-python
         (cl-find-if #'file-executable-p candidates)
+        (xlsx-diff--pyuno-linked-python program-dir)
         (executable-find "python3")
         (user-error "Cannot find a Python for LibreOffice; set `xlsx-diff-uno-python'"))))
 
@@ -990,6 +1065,21 @@ Return the process.  Its sentinel removes TEMP-DIR when it ends."
          (new-path (xlsx-diff--side-path new-side temp-dir 1))
          (command (xlsx-diff-calc-command python xlsx-diff--calc-script
                                           soffice old-path new-path))
+         (program-dir (xlsx-diff--soffice-program-dir soffice))
+         (old-pythonpath (getenv "PYTHONPATH"))
+         (pythonpath (xlsx-diff-calc-pythonpath program-dir old-pythonpath
+                                                path-separator))
+         (old-ure-bootstrap (getenv "URE_BOOTSTRAP"))
+         (ure-bootstrap (xlsx-diff-calc-ure-bootstrap program-dir
+                                                      old-ure-bootstrap))
+         ;; Nix and the LibreOffice tarball have `uno.py' only in the
+         ;; program directory, which is not on the path of `python3'.
+         ;; Without URE_BOOTSTRAP, pyuno does not read `fundamentalrc'
+         ;; and knows no office types (Debian's `uno.py' sets it).
+         (process-environment (append
+                               (list (concat "PYTHONPATH=" pythonpath)
+                                     (concat "URE_BOOTSTRAP=" ure-bootstrap))
+                               process-environment))
          (buffer (generate-new-buffer " *xlsx-diff-calc*"))
          (process (make-process :name "xlsx-diff-calc"
                                 :buffer buffer

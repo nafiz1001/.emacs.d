@@ -7,13 +7,16 @@ the compare and leaves LibreOffice open.
 
 Run it with the Python of LibreOffice: the one that can `import uno`. On a Linux distribution this is
 usually the system `python3` with the `python3-uno` package. On Windows and macOS it is the `python`
-in the LibreOffice installation.
+in the LibreOffice installation. On Nix, put the LibreOffice program directory on PYTHONPATH and run
+it with a `python3` of the minor version that pyuno links.
 
 Exit status: 0 on success, 1 if LibreOffice does not answer or the compare fails, 2 if `uno` is
-missing.
+missing or needs another Python version.
 """
 import argparse
+import importlib.util
 import os
+import re
 import subprocess
 import sys
 import time
@@ -23,6 +26,48 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from com.sun.star.bridge import XUnoUrlResolver
     from com.sun.star.uno import XComponentContext
+
+
+def _pyuno_python_version(program_dir):
+    """Return the (major, minor) version of the libpython that pyuno in PROGRAM_DIR links, or None.
+
+    None if PROGRAM_DIR has no pyuno library or the library names no libpython. Then the check
+    cannot tell, for example with the bundled Python of Windows and macOS.
+    """
+    for name in ("libpyuno.so", "libpyuno.dylib"):
+        path = os.path.join(program_dir, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "rb") as library:
+            match = re.search(rb"libpython(\d+)\.(\d+)", library.read())
+        if match:
+            return (int(match.group(1)), int(match.group(2)))
+    return None
+
+
+# Tests: lisp/xlsx-diff/test_xlsx_calc_compare.py.
+def _exit_if_pyuno_needs_another_python():
+    # pyuno of another minor version loads a second libpython into this process, which crashes
+    # instead of raising ImportError.
+    spec = importlib.util.find_spec("uno")
+    if spec is None or spec.origin is None:
+        return
+    program_dir = os.path.dirname(spec.origin)
+    needed = _pyuno_python_version(program_dir)
+    running = (sys.version_info.major, sys.version_info.minor)
+    if needed is None or needed == running:
+        return
+    needed_text = "%d.%d" % needed
+    running_text = "%d.%d" % running
+    print(
+        f"LibreOffice pyuno needs Python {needed_text}, but {sys.executable} is {running_text}: "
+        + f"run this script with a Python {needed_text} (in Emacs: set xlsx-diff-uno-python)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+_exit_if_pyuno_needs_another_python()
 
 try:
     import uno

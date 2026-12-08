@@ -609,6 +609,38 @@ A nil value becomes a JSON null."
                  (xlsx-diff-calc-command "/p/python3" "/s/c.py" "/o/soffice"
                                          "/w/a.xlsx" "/w/b.xlsx"))))
 
+(ert-deftest xlsx-diff-test-calc-pythonpath ()
+  (should (equal "/lo/program" (xlsx-diff-calc-pythonpath "/lo/program" nil ":")))
+  (should (equal "/lo/program" (xlsx-diff-calc-pythonpath "/lo/program" "" ":")))
+  (should (equal "/lo/program:/a:/b"
+                 (xlsx-diff-calc-pythonpath "/lo/program" "/a:/b" ":")))
+  (should (equal "C:/lo/program;C:/a"
+                 (xlsx-diff-calc-pythonpath "C:/lo/program" "C:/a" ";"))))
+
+(ert-deftest xlsx-diff-test-calc-ure-bootstrap ()
+  (should (equal "vnd.sun.star.pathname:/lo/program/fundamentalrc"
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/" nil)))
+  (should (equal "vnd.sun.star.pathname:/lo/program/fundamentalrc"
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/" "")))
+  (should (equal "file:///mine/fundamentalrc"
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/"
+                                               "file:///mine/fundamentalrc"))))
+
+(ert-deftest xlsx-diff-test-soffice-program-dir-follows-link ()
+  (let* ((root (make-temp-file "xlsx-diff-lo" t))
+         (program-dir (file-name-as-directory
+                       (expand-file-name "program" root)))
+         (soffice (expand-file-name "soffice" program-dir))
+         (link (expand-file-name "soffice-link" root)))
+    (unwind-protect
+        (progn
+          (make-directory program-dir)
+          (xlsx-diff-tests--make-executable soffice)
+          (make-symbolic-link soffice link)
+          (should (equal (file-truename program-dir)
+                         (xlsx-diff--soffice-program-dir link))))
+      (delete-directory root t))))
+
 (ert-deftest xlsx-diff-test-calc-script-exists ()
   (should (equal "xlsx_calc_compare.py"
                  (file-name-nondirectory xlsx-diff--calc-script)))
@@ -646,6 +678,37 @@ A nil value becomes a JSON null."
                      (lambda (_program &optional _remote) nil)))
             (should-error (xlsx-diff--calc-python soffice) :type 'user-error)))
       (delete-directory program-dir t))))
+
+(ert-deftest xlsx-diff-test-pyuno-linked-python ()
+  (let* ((root (make-temp-file "xlsx-diff-lo" t))
+         (program-dir (expand-file-name "program" root))
+         (other-dir (expand-file-name "other-python3-3.1" root))
+         (python-dir (expand-file-name "fake-python3-3.14" root))
+         (bin-dir (expand-file-name "bin" python-dir))
+         (python (expand-file-name "python3" bin-dir))
+         (library (expand-file-name "libpyuno.so" program-dir))
+         (run-path (concat "\0" root "/lib:" other-dir "/lib:"
+                           python-dir "/lib\0")))
+    (unwind-protect
+        (progn
+          (make-directory program-dir)
+          (should-not (xlsx-diff--pyuno-linked-python program-dir))
+          (write-region run-path nil library nil 'silent)
+          (should-not (xlsx-diff--pyuno-linked-python program-dir))
+          (make-directory bin-dir t)
+          (xlsx-diff-tests--make-executable python)
+          (should (equal python (xlsx-diff--pyuno-linked-python program-dir))))
+      (delete-directory root t))))
+
+(ert-deftest xlsx-diff-test-calc-python-uses-pyuno-linked-python ()
+  (let ((xlsx-diff-uno-python nil))
+    (cl-letf (((symbol-function 'xlsx-diff--pyuno-linked-python)
+               (lambda (_program-dir) "/nix/python3/bin/python3"))
+              ((symbol-function 'executable-find)
+               (lambda (program &optional _remote)
+                 (concat "/bin/" program))))
+      (should (equal "/nix/python3/bin/python3"
+                     (xlsx-diff--calc-python "/no/such/soffice"))))))
 
 (ert-deftest xlsx-diff-test-calc-python-option-wins ()
   (let ((xlsx-diff-uno-python "/opt/lo/python"))
