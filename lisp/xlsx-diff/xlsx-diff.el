@@ -57,8 +57,9 @@
 ;;
 ;; Emacs puts the program directory of LibreOffice (where the real
 ;; `soffice' is) first on PYTHONPATH, so the Python finds `uno.py' there.
-;; It sets URE_BOOTSTRAP to `fundamentalrc' in that directory, if it is
-;; not set, so pyuno knows the office types.  The Nix package of LibreOffice has no Python of its own, so Emacs uses
+;; It sets URE_BOOTSTRAP to the real `fundamentalrc' in that directory,
+;; after symbolic links, if it is not set, so pyuno knows the office
+;; types.  The Nix package of LibreOffice has no Python of its own, so Emacs uses
 ;; the Python whose `lib' directory is in the run path of `libpyuno.so'.
 ;; The Python must have the minor version that pyuno links.  If it does
 ;; not, the script stops with an error that gives both versions.  Then
@@ -459,13 +460,13 @@ directories."
       (xlsx-diff--join-strings separator directories))))
 
 ;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
-(defun xlsx-diff-calc-ure-bootstrap (program-dir ure-bootstrap)
-  "Return the URE_BOOTSTRAP value that names `fundamentalrc' in PROGRAM-DIR.
-PROGRAM-DIR is the program directory of LibreOffice and ends with a
-directory separator.  URE_BOOTSTRAP is the current value, or nil.  If it
-is not empty, return it unchanged."
+(defun xlsx-diff-calc-ure-bootstrap (fundamentalrc ure-bootstrap)
+  "Return the URE_BOOTSTRAP value that names the file FUNDAMENTALRC.
+FUNDAMENTALRC is the absolute name of `fundamentalrc' of LibreOffice.
+URE_BOOTSTRAP is the current value, or nil.  If it is not empty, return
+it unchanged."
   (if (or (null ure-bootstrap) (equal ure-bootstrap ""))
-      (let ((parts (list "vnd.sun.star.pathname:" program-dir "fundamentalrc")))
+      (let ((parts (list "vnd.sun.star.pathname:" fundamentalrc)))
         (xlsx-diff--join-strings "" parts))
     ure-bootstrap))
 
@@ -992,6 +993,16 @@ It has `uno.py'.  SOFFICE on `exec-path' is often a symbolic link."
   (let ((true-soffice (file-truename soffice)))
     (file-name-directory true-soffice)))
 
+;; Tests: lisp/xlsx-diff/xlsx-diff-tests.el.
+(defun xlsx-diff--fundamentalrc (program-dir)
+  "Return the real `fundamentalrc' in PROGRAM-DIR, after symbolic links.
+LibreOffice takes its installation directory from the directory of the
+`fundamentalrc' name it gets.  The wrapped Nix package has only links to
+the files of `program', and no `share' next to it, so LibreOffice
+without the real name starts with no configuration and aborts."
+  (let ((fundamentalrc (expand-file-name "fundamentalrc" program-dir)))
+    (file-truename fundamentalrc)))
+
 (defconst xlsx-diff--python-lib-dir-regexp
   "\\(/[^\0:]*/[^/\0:]*python3[^/\0:]*\\)/lib[\0:]"
   "Regexp for the `lib' directory of a Python in the run path of a library.
@@ -1069,13 +1080,17 @@ Return the process.  Its sentinel removes TEMP-DIR when it ends."
          (old-pythonpath (getenv "PYTHONPATH"))
          (pythonpath (xlsx-diff-calc-pythonpath program-dir old-pythonpath
                                                 path-separator))
+         (fundamentalrc (xlsx-diff--fundamentalrc program-dir))
          (old-ure-bootstrap (getenv "URE_BOOTSTRAP"))
-         (ure-bootstrap (xlsx-diff-calc-ure-bootstrap program-dir
+         (ure-bootstrap (xlsx-diff-calc-ure-bootstrap fundamentalrc
                                                       old-ure-bootstrap))
          ;; Nix and the LibreOffice tarball have `uno.py' only in the
          ;; program directory, which is not on the path of `python3'.
          ;; Without URE_BOOTSTRAP, pyuno does not read `fundamentalrc'
          ;; and knows no office types (Debian's `uno.py' sets it).
+         ;; The script starts `soffice', which inherits URE_BOOTSTRAP,
+         ;; so it must name the real `fundamentalrc' (see
+         ;; `xlsx-diff--fundamentalrc').
          (process-environment (append
                                (list (concat "PYTHONPATH=" pythonpath)
                                      (concat "URE_BOOTSTRAP=" ure-bootstrap))

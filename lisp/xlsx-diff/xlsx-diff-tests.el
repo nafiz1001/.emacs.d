@@ -619,12 +619,30 @@ A nil value becomes a JSON null."
 
 (ert-deftest xlsx-diff-test-calc-ure-bootstrap ()
   (should (equal "vnd.sun.star.pathname:/lo/program/fundamentalrc"
-                 (xlsx-diff-calc-ure-bootstrap "/lo/program/" nil)))
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/fundamentalrc"
+                                               nil)))
   (should (equal "vnd.sun.star.pathname:/lo/program/fundamentalrc"
-                 (xlsx-diff-calc-ure-bootstrap "/lo/program/" "")))
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/fundamentalrc"
+                                               "")))
   (should (equal "file:///mine/fundamentalrc"
-                 (xlsx-diff-calc-ure-bootstrap "/lo/program/"
+                 (xlsx-diff-calc-ure-bootstrap "/lo/program/fundamentalrc"
                                                "file:///mine/fundamentalrc"))))
+
+(ert-deftest xlsx-diff-test-fundamentalrc-follows-link ()
+  (let* ((root (make-temp-file "xlsx-diff-lo" t))
+         (real-dir (expand-file-name "real/program" root))
+         (wrapped-dir (expand-file-name "wrapped/program" root))
+         (real-rc (expand-file-name "fundamentalrc" real-dir))
+         (wrapped-rc (expand-file-name "fundamentalrc" wrapped-dir)))
+    (unwind-protect
+        (progn
+          (make-directory real-dir t)
+          (make-directory wrapped-dir t)
+          (write-region "" nil real-rc)
+          (make-symbolic-link real-rc wrapped-rc)
+          (should (equal (file-truename real-rc)
+                         (xlsx-diff--fundamentalrc wrapped-dir))))
+      (delete-directory root t))))
 
 (ert-deftest xlsx-diff-test-soffice-program-dir-follows-link ()
   (let* ((root (make-temp-file "xlsx-diff-lo" t))
