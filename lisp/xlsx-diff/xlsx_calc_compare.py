@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from com.sun.star.uno import XComponentContext
 
 
-def _pyuno_python_version(program_dir):
+def _pyuno_python_version(program_dir: str) -> tuple[int, int] | None:
     """Return the (major, minor) version of the libpython that pyuno in PROGRAM_DIR links, or None.
 
     None if PROGRAM_DIR has no pyuno library or the library names no libpython. Then the check
