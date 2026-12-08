@@ -33,6 +33,8 @@
 ;;   point or the test method or function at point.  t in `freezeman'
 ;;   opens it.  The commands at
 ;;   point need the tree-sitter parser of Python (`python-ts-mode').
+;;   --reuse-db is on by default.  -C (--create-db) recreates the test
+;;   database, for example after a branch change with other migrations.
 ;;
 ;; All of them, but the menus, run in the `dev' container of
 ;; oci/compose.dev.yaml (see oci/DEVELOPMENT.md of the checkout).  They
@@ -1716,12 +1718,18 @@ the application its development settings after it."
 ;;;###autoload (autoload 'freezeman-pytest "freezeman" nil t)
 (transient-define-prefix freezeman-pytest ()
   "Run the Freezeman backend tests with pytest in `dev'."
+  ;; The test database survives between runs, so a run skips the
+  ;; migrations.  --create-db recreates it even with --reuse-db.
+  ;; freezeman-tests-pytest-db-flags in
+  ;; lisp/freezeman/freezeman-tests.el tests these flags.
+  :value '("--reuse-db")
   ["Flags"
    ("-x" "Stop at the first failure" "--exitfirst")
    ("-v" "Verbose" "-v")
    ("-l" "Only the last failures" "--lf")
    ("-s" "No output capture" "-s")
    ("-r" "Reuse the test database" "--reuse-db")
+   ("-C" "Recreate the test database" "--create-db")
    ("-n" "Parallel (pytest-xdist)" "--numprocesses=auto")]
   ["Run"
    ("a" "All tests" freezeman-pytest-all)

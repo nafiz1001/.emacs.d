@@ -1304,6 +1304,18 @@ Fail if the Python grammar is missing."
                        (list "exec" "-T" "--workdir" backend "dev"
                              "python" "-m" "pytest" "-x")))))))
 
+(ert-deftest freezeman-tests-pytest-db-flags ()
+  "The menu reuses the test database by default, and -C recreates it."
+  (let* ((prefix (get 'freezeman-pytest 'transient--prefix))
+         (value (transient-default-value prefix)))
+    (should (equal value '("--reuse-db"))))
+  ;; The layout format changes between transient versions, as in
+  ;; `freezeman-tests-menu'.
+  (let* ((suffix (transient-get-suffix 'freezeman-pytest "-C"))
+         (spec (if (vectorp suffix) (append suffix nil) suffix))
+         (words (flatten-tree spec)))
+    (should (member "--create-db" words))))
+
 (ert-deftest freezeman-tests-pytest-outside-backend ()
   "A file outside backend/ has no tests to run."
   (freezeman-tests--with-pytest-dry-run
