@@ -221,6 +221,14 @@ defaults win over `completion-styles', so clear them too."
   ;; `icomplete--fido-mode-setup', so these values replace fido's flex.
   (add-hook 'icomplete-minibuffer-setup-hook #'my/fido-use-orderless))
 
+;; Copy the candidates of a minibuffer prompt into a buffer that stays
+;; after the prompt exits.
+(use-package embark
+  :ensure t
+  :bind (:map minibuffer-local-map
+         ("C-c C-c" . embark-collect)
+         ("C-c C-e" . embark-export)))
+
 ;;; Files
 
 ;; File manager.
