@@ -335,6 +335,96 @@ defaults win over `completion-styles', so clear them too."
     (transient-append-suffix 'magit-diff "t"
       '("X" "Excel diff" xlsx-diff-magit-dwim))))
 
+;; Open Excel workbooks in LibreOffice Calc, not as a zip listing.  This
+;; covers `find-file' and Magit blob buffers (a file at a revision or in
+;; the index), because both choose the mode from `auto-mode-alist'.  A
+;; blob opens as a read-only copy.  To see the zip listing, use M-x
+;; find-file-literally, then M-x archive-mode.
+(use-package arc-mode
+  :ensure nil
+  :preface
+  (defconst my/excel-file-regexp "\\.\\(?:xlsx\\|xlsm\\|xls\\)\\'"
+    "Regexp for the file names of Excel workbooks.")
+
+  (defvar my/excel-blob-directory nil
+    "Directory of the copies of Magit blob workbooks, or nil.
+One directory for each Emacs session.  `kill-emacs-hook' deletes it.")
+
+  (defun my/libreoffice-program ()
+    "Return the LibreOffice program, or nil if there is none."
+    (let ((mac-app "/Applications/LibreOffice.app/Contents/MacOS/soffice"))
+      (or (executable-find "soffice")
+          (executable-find "libreoffice")
+          ;; The macOS app does not put soffice on PATH.
+          (and (eq system-type 'darwin)
+               (file-executable-p mac-app)
+               mac-app))))
+
+  (defun my/excel-blob-file-name (buffer-name)
+    "Return the file name for a copy of the Magit blob buffer BUFFER-NAME.
+Magit names a blob buffer \"dir/book.xlsx.~REV~\".  The result is
+\"book~REV.xlsx\": Calc detects the format from the last extension."
+    (let* ((visible-name (string-trim-left buffer-name " "))
+           (base (file-name-nondirectory visible-name))
+           ;; Windows does not allow these characters in a file name.
+           (safe-base (replace-regexp-in-string "[:*?\"<>|\\]" "_" base)))
+      (if (string-match "\\`\\(.*\\)\\(\\.[^.]+\\)\\.~\\(.*\\)~\\'" safe-base)
+          (let ((stem (match-string 1 safe-base))
+                (extension (match-string 2 safe-base))
+                (rev (match-string 3 safe-base)))
+            (concat stem "~" rev extension))
+        safe-base)))
+
+  (defun my/excel-blob-file (buffer)
+    "Write the bytes of the Magit blob BUFFER to a file and return its name."
+    (unless (and my/excel-blob-directory
+                 (file-directory-p my/excel-blob-directory))
+      (setq my/excel-blob-directory (make-temp-file "emacs-excel" t)))
+    (let* ((name (buffer-name buffer))
+           (base (my/excel-blob-file-name name))
+           (file (expand-file-name base my/excel-blob-directory))
+           (coding-system-for-write 'binary))
+      (with-current-buffer buffer
+        (save-restriction
+          (widen)
+          (write-region nil nil file nil 'silent)))
+      file))
+
+  (defun my/delete-excel-blob-directory ()
+    "Delete the directory of the copies of Magit blob workbooks."
+    (when (and my/excel-blob-directory
+               (file-directory-p my/excel-blob-directory))
+      (delete-directory my/excel-blob-directory t)))
+
+  (defun my/kill-buffer-if-live (buffer)
+    "Kill BUFFER if it is live."
+    (when (buffer-live-p buffer)
+      (kill-buffer buffer)))
+
+  (defun my/open-in-libreoffice-calc ()
+    "Open the workbook of the current buffer in LibreOffice Calc.
+Then kill the buffer.  A Magit blob opens as a read-only copy."
+    (let* ((blob (bound-and-true-p magit-buffer-file-name))
+           (buffer (current-buffer))
+           (file (if blob
+                     (my/excel-blob-file buffer)
+                   (expand-file-name buffer-file-name)))
+           (view-arguments (and blob (list "--view")))
+           (arguments (append (list "--calc") view-arguments (list file)))
+           (program (my/libreoffice-program)))
+      ;; Destination 0: Emacs does not wait, and Calc stays open after
+      ;; Emacs exits.
+      (apply #'call-process program nil 0 nil arguments)
+      ;; `find-file' and Magit still use the buffer after the mode
+      ;; function returns, so kill it later.
+      (run-at-time 0 nil #'my/kill-buffer-if-live buffer)
+      (message "Opened %s in LibreOffice Calc" file)))
+  :init
+  (when (my/libreoffice-program)
+    (add-to-list 'auto-mode-alist
+                 (cons my/excel-file-regexp #'my/open-in-libreoffice-calc))
+    (add-hook 'kill-emacs-hook #'my/delete-excel-blob-directory)))
+
 ;; Project commands (C-x p).
 ;; magit-project-status is autoloaded, so this does not wait for Magit to load.
 (use-package project
