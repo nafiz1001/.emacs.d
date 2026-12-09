@@ -850,9 +850,42 @@ Then kill the buffer.  A Magit blob opens as a read-only copy."
 ;; MisTTY needs a pty, which native Windows Emacs does not have.
 ;; `unless', not :if: use-package installs an :ensure package even if
 ;; :if is nil.
+;; C-x p a starts Claude Code at the project root in MisTTY.  Tests:
+;; test/project-claude-tests.el.
 (unless (eq system-type 'windows-nt)
   (use-package mistty
-    :ensure t))
+    :ensure t
+    :preface
+    (defun my/project-claude-buffer-name ()
+      "Return the name of the Claude buffer of the project in `default-directory'."
+      (project-prefixed-buffer-name "claude"))
+
+    (defun my/project-claude (&optional new)
+      "Show the Claude Code buffer of the current project, or start one.
+With prefix argument NEW, start one more session."
+      (interactive "P")
+      (let* ((project (project-current t))
+             (default-directory (project-root project))
+             (name (my/project-claude-buffer-name))
+             (buffer (get-buffer name)))
+        ;; Remote: look for claude on the host of the project.
+        (unless (executable-find "claude" t)
+          (user-error "Cannot find the claude program"))
+        (if (and (not new)
+                 (buffer-live-p buffer)
+                 (process-live-p (get-buffer-process buffer)))
+            (pop-to-buffer buffer)
+          (let ((created (mistty-create "claude")))
+            (with-current-buffer created
+              (rename-buffer name t))))))
+
+    (defun my/project-add-claude-command ()
+      "Add `my/project-claude' to C-x p and to the project switch menu."
+      (define-key project-prefix-map "a" #'my/project-claude)
+      (add-to-list 'project-switch-commands '(my/project-claude "Claude" ?a) t))
+    :init
+    (with-eval-after-load 'project
+      (my/project-add-claude-command))))
 
 ;; Manages Docker and Podman containers.
 (use-package docker
