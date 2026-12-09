@@ -261,12 +261,26 @@ fn main() {
         (progn
           (ts-indent-guess-mode 1)
           (should (memq #'ts-indent-guess-detect hack-local-variables-hook))
-          (should (memq 'ts-indent-guess--mode-line mode-line-misc-info))
+          (should (member ts-indent-guess--mode-line-entry
+                          mode-line-misc-info))
           (ts-indent-guess-mode -1)
           (should-not (memq #'ts-indent-guess-detect
                             hack-local-variables-hook))
-          (should-not (memq 'ts-indent-guess--mode-line
-                            mode-line-misc-info)))
+          (should-not (member ts-indent-guess--mode-line-entry
+                              mode-line-misc-info)))
+      (ts-indent-guess-mode (if was-on 1 -1)))))
+
+(ert-deftest ts-indent-guess-test-mode-line-entry-is-list ()
+  "The entry first in `mode-line-misc-info' is a list, not a symbol.
+A symbol first in the list makes it a conditional that hides the
+indicator."
+  (let ((was-on ts-indent-guess-mode)
+        (mode-line-misc-info '((global-mode-string ("" global-mode-string)))))
+    (unwind-protect
+        (progn
+          (ts-indent-guess-mode -1)
+          (ts-indent-guess-mode 1)
+          (should (consp (car mode-line-misc-info))))
       (ts-indent-guess-mode (if was-on 1 -1)))))
 
 (ert-deftest ts-indent-guess-test-mode-line-option ()

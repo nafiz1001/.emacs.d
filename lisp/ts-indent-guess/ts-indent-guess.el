@@ -138,6 +138,15 @@ With a prefix argument CONVERT, also convert the leading whitespace."
 ;; The mode line ignores `:eval' in a variable without this property.
 (put 'ts-indent-guess--mode-line 'risky-local-variable t)
 
+;; A list, not the bare symbol: a symbol first in `mode-line-misc-info'
+;; turns the whole list into a (SYMBOL THEN ELSE) conditional, and the
+;; mode line then hides the indicator and the next entries.
+;; Test: lisp/ts-indent-guess/ts-indent-guess-tests.el
+;; (ts-indent-guess-test-mode-line-entry-is-list).
+(defconst ts-indent-guess--mode-line-entry
+  '(ts-indent-guess-mode ts-indent-guess--mode-line)
+  "Entry of `mode-line-misc-info' that shows the indicator.")
+
 (defun ts-indent-guess-detect ()
   "Set the indentation of this tree-sitter buffer from its content.
 Try each candidate offset with the indent rules of the major mode, and
@@ -234,10 +243,10 @@ Also show the indentation in the mode line, if
         ;; This hook runs after the major mode creates its parsers, and
         ;; after .editorconfig and file variables are applied.
         (add-hook 'hack-local-variables-hook #'ts-indent-guess-detect)
-        (add-to-list 'mode-line-misc-info 'ts-indent-guess--mode-line))
+        (add-to-list 'mode-line-misc-info ts-indent-guess--mode-line-entry))
     (remove-hook 'hack-local-variables-hook #'ts-indent-guess-detect)
     (setq mode-line-misc-info
-          (delq 'ts-indent-guess--mode-line mode-line-misc-info))))
+          (delete ts-indent-guess--mode-line-entry mode-line-misc-info))))
 
 (provide 'ts-indent-guess)
 ;;; ts-indent-guess.el ends here
