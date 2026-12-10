@@ -1203,7 +1203,11 @@ Call REPORT-FN with the diagnostics."
          ;; in its working directory, not in the directory of the file.
          (package-dir (or (locate-dominating-file file "package.json")
                           root))
-         (workdir (directory-file-name package-dir))
+         ;; `locate-dominating-file' abbreviates the name to ~/..., and
+         ;; the container does not expand ~.  Test:
+         ;; `freezeman-tests-flymake-eslint-workdir-under-home'.
+         (expanded-dir (expand-file-name package-dir))
+         (workdir (directory-file-name expanded-dir))
          (stack (freezeman--current-dev-stack root))
          (command (freezeman--eslint-command stack workdir file))
          (output (generate-new-buffer " *freezeman-eslint*"))

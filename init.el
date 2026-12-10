@@ -584,7 +584,12 @@ Then kill the buffer.  A Magit blob opens as a read-only copy."
   ;; Emacs 31 Flymake runs a backend only in `trusted-content' files.
   ;; Eglot starts the server without that check, and this backend only
   ;; reports the diagnostics that the server sent.
-  (put 'eglot-flymake-backend 'flymake-always-safe t))
+  (put 'eglot-flymake-backend 'flymake-always-safe t)
+  ;; Servers in containers (Freezeman `dev') do not see the Emacs PID.
+  ;; vscode-languageserver checks the PID every 3 s and exits if it is
+  ;; missing. A global value, because `eglot-reconnect' runs outside the
+  ;; file buffer. Servers still exit when their stdin closes.
+  (setq eglot-withhold-process-id t))
 
 ;; ESLint diagnostics beside the Eglot diagnostics, as a second Flymake
 ;; backend. Eglot gives a buffer only one language server. ESLint only

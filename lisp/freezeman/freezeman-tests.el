@@ -728,6 +728,24 @@ text of the checked buffer."
                          "--format" "json")))
     (should (equal (car command) "podman-compose"))))
 
+(ert-deftest freezeman-tests-flymake-eslint-workdir-under-home ()
+  "The workdir of eslint_d is absolute when the checkout is under HOME.
+`locate-dominating-file' gives ~/..., which the container cannot use."
+  (let* ((home (directory-file-name temporary-file-directory))
+         (home-entry (concat "HOME=" home))
+         (process-environment (cons home-entry process-environment))
+         ;; nil makes `abbreviate-file-name' read HOME again.
+         (abbreviated-home-dir nil)
+         (lisp `(progn (princ ,freezeman-tests--eslint-output)
+                       (kill-emacs 0)))
+         (run (freezeman-tests--run-eslint lisp))
+         (command (nth 0 run))
+         (workdir-flag (member "--workdir" command))
+         (workdir (cadr workdir-flag)))
+    (should workdir)
+    (should (file-name-absolute-p workdir))
+    (should-not (string-prefix-p "~" workdir))))
+
 (ert-deftest freezeman-tests-flymake-eslint-diagnostics ()
   "Exit status 1 with JSON gives one diagnostic per message with a line."
   (let* ((lisp `(progn (princ ,freezeman-tests--eslint-output)
