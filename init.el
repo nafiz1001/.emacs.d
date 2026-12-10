@@ -161,7 +161,7 @@
 (use-package tab-bar
   :ensure nil
   :custom
-  (tab-bar-mode t))
+  (tab-bar-mode nil))
 
 ;; Shows the keys that can follow a prefix key.
 (use-package which-key
