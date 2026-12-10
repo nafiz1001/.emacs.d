@@ -330,6 +330,51 @@ A relative extra file is relative to the root."
                      "python manage.py runserver"
                      "/srv/freezeman/")))))
 
+(defvar freezeman-tests--log-hook-buffers nil
+  "Buffers where `freezeman-tests--record-log-hook' ran, last first.")
+
+(defun freezeman-tests--record-log-hook ()
+  "Record the current buffer in `freezeman-tests--log-hook-buffers'."
+  (push (current-buffer) freezeman-tests--log-hook-buffers))
+
+(ert-deftest freezeman-tests-manage-runserver-log-hook ()
+  "`freezeman-log-buffer-hook' runs in the buffer of the server."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (freezeman-log-buffer-hook (list #'freezeman-tests--record-log-hook))
+        (freezeman-tests--log-hook-buffers nil))
+    (unwind-protect
+        (progn
+          (freezeman-tests--with-stubs
+            (cl-letf (((symbol-function 'async-shell-command)
+                       (lambda (_command buffer-name)
+                         (get-buffer-create buffer-name))))
+              (freezeman-manage-runserver)))
+          (should (equal freezeman-tests--log-hook-buffers
+                         (list (get-buffer freezeman--runserver-buffer)))))
+      (freezeman--kill-buffer freezeman--runserver-buffer))))
+
+(ert-deftest freezeman-podman-tests-logs-log-hook ()
+  "`freezeman-log-buffer-hook' runs in the buffer of podman-compose logs."
+  (let* ((freezeman-project-root "/srv/freezeman")
+         (freezeman-podman-dry-run nil)
+         (freezeman-log-buffer-hook (list #'freezeman-tests--record-log-hook))
+         (freezeman-tests--log-hook-buffers nil)
+         (buffer-name "*freezeman-podman: logs*"))
+    (unwind-protect
+        (progn
+          (freezeman-tests--with-stubs
+            ;; The stub of the macro drops :buffer.  The hook needs it.
+            (cl-letf (((symbol-function 'make-process)
+                       (lambda (&rest args)
+                         (make-pipe-process :name "freezeman-tests-process"
+                                            :buffer (plist-get args :buffer)
+                                            :noquery t)))
+                      ((symbol-function 'pop-to-buffer) #'ignore))
+              (freezeman-podman-logs '("-f") '("dev"))))
+          (should (equal freezeman-tests--log-hook-buffers
+                         (list (get-buffer buffer-name)))))
+      (freezeman--kill-buffer buffer-name))))
+
 (ert-deftest freezeman-tests-manage-runserver-command-windows ()
   "The space in the root tests the quoting for cmd.exe.
 `system-type' is bound inside the stubs: stubbing the primitive
@@ -1025,6 +1070,14 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
         (should (equal (cdr calls)
                        '("ps" "--format" "{{.Names}}" "--filter"
                          "label=io.podman.compose.project=freezeman")))))))
+
+(ert-deftest freezeman-podman-tests-logs-dry-run-no-log-hook ()
+  "A dry run of the logs starts no buffer, so the hook does not run."
+  (let ((freezeman-log-buffer-hook (list #'freezeman-tests--record-log-hook))
+        (freezeman-tests--log-hook-buffers nil))
+    (freezeman-podman-tests--dry
+      (freezeman-podman-logs '("-f") '("dev")))
+    (should-not freezeman-tests--log-hook-buffers)))
 
 (ert-deftest freezeman-podman-tests-color-logs-none-running ()
   (freezeman-podman-tests--dry

@@ -850,6 +850,29 @@ In a dry run, start nothing and return the list of words."
         (podman-runner-dry-run cmd :detail detail)
       (podman-runner-run-comint cmd :buffer buffer-name :detail detail))))
 
+(defvar freezeman-log-buffer-hook nil
+  "Hook run in a buffer that shows a log.
+The logs are the container logs and the output of the Django server
+and npm start.  The hook runs after the command starts.")
+
+;; After the start: `podman-runner-run-comint' calls `comint-mode', which
+;; kills the local variables that a hook function sets.
+;; lisp/freezeman/freezeman-tests.el tests this function.
+(defun freezeman--run-log-buffer-hook (buffer)
+  "Run `freezeman-log-buffer-hook' in BUFFER, if BUFFER is live."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (run-hooks 'freezeman-log-buffer-hook))))
+
+(defun freezeman--run-log-hook-of-run (run)
+  "Run `freezeman-log-buffer-hook' in the buffer of RUN.
+Do nothing if RUN is not a `podman-runner-run', for example the list of
+words of a dry run."
+  (when (podman-runner-run-p run)
+    (let* ((process (podman-runner-run-process-of run))
+           (buffer (process-buffer process)))
+      (freezeman--run-log-buffer-hook buffer))))
+
 ;;;;; Commands in the dev container
 
 ;; lisp/freezeman/freezeman-tests.el tests this function.
@@ -935,6 +958,12 @@ switch to it."
 ;; `async-shell-command' uses cmd.exe on native Windows.  The working
 ;; directory in `dev' is the root of the checkout.
 
+(defconst freezeman--runserver-buffer "python manage.py runserver"
+  "Name of the buffer of `freezeman-manage-runserver'.")
+
+(defconst freezeman--npm-start-buffer "npm start"
+  "Name of the buffer of `freezeman-npm-start'.")
+
 ;;;###autoload
 (defun freezeman-manage-runserver ()
   "Run the Django development server of the Freezeman backend.
@@ -946,8 +975,10 @@ Kill the buffer of an earlier server first."
          (server (freezeman--runserver-command stack))
          (command (podman-runner-shell-command server)))
     (freezeman--ensure-dev root)
-    (freezeman--kill-buffer "python manage.py runserver")
-    (async-shell-command command "python manage.py runserver")))
+    (freezeman--kill-buffer freezeman--runserver-buffer)
+    (async-shell-command command freezeman--runserver-buffer)
+    (let ((buffer (get-buffer freezeman--runserver-buffer)))
+      (freezeman--run-log-buffer-hook buffer))))
 
 ;;;###autoload
 (defun freezeman-npm-start ()
@@ -960,8 +991,10 @@ Kill the buffer of an earlier run first."
          (npm (freezeman--npm-start-command stack))
          (command (podman-runner-shell-command npm)))
     (freezeman--ensure-dev root)
-    (freezeman--kill-buffer "npm start")
-    (async-shell-command command "npm start")))
+    (freezeman--kill-buffer freezeman--npm-start-buffer)
+    (async-shell-command command freezeman--npm-start-buffer)
+    (let ((buffer (get-buffer freezeman--npm-start-buffer)))
+      (freezeman--run-log-buffer-hook buffer))))
 
 (defvar freezeman--manage-shell-process nil
   "Process of the last Django shell that `freezeman-manage-shell' started.")
@@ -1515,7 +1548,9 @@ the checkout."
    (let* ((flags (transient-args 'freezeman-podman-logs-menu))
           (services (freezeman-podman--read-services)))
      (list flags services)))
-  (freezeman-podman--compose-services "logs" flags services))
+  (let ((run (freezeman-podman--compose-services "logs" flags services)))
+    (freezeman--run-log-hook-of-run run)
+    run))
 
 (defun freezeman-podman-exec (flags service command)
   "Run COMMAND in SERVICE with \"podman-compose exec\" and FLAGS."
@@ -1585,7 +1620,9 @@ If CONTAINERS is nil, use all running containers of the project."
          (args (freezeman--color-logs-args chosen)))
     (unless chosen
       (user-error "No running Freezeman container"))
-    (apply #'freezeman-podman--podman args)))
+    (let ((run (apply #'freezeman-podman--podman args)))
+      (freezeman--run-log-hook-of-run run)
+      run)))
 
 ;;;;; Restore
 

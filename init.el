@@ -82,8 +82,23 @@
 ;; Keeps Emacs fast in files with very long lines.
 (use-package so-long
   :ensure nil
+  :preface
+  ;; `global-so-long-mode' checks a file only when it opens, so log
+  ;; buffers turn this on from their own hooks. comint shows ANSI colors
+  ;; with the `font-lock-face' property, which needs `font-lock-mode'.
+  ;; Log buffers have no font-lock keywords, so font-lock costs little.
+  ;; Test: test/so-long-tests.el
+  (defun my/so-long-minor-mode-keep-colors ()
+    "Turn on `so-long-minor-mode', but keep `font-lock-mode'."
+    (let ((modes (remq 'font-lock-mode so-long-minor-modes)))
+      (setq-local so-long-minor-modes modes))
+    (so-long-minor-mode 1))
   :custom
-  (global-so-long-mode t))
+  (global-so-long-mode t)
+  ;; Above this line length, redisplay and font-lock look only at a
+  ;; region around point. Unlike so-long, this also acts on lines that
+  ;; grow after the buffer opens, as in logs. Default: 50000.
+  (long-line-threshold 10000))
 
 ;; Repeats some commands with their last key, for example C-x o o.
 (use-package repeat
@@ -958,8 +973,10 @@ With prefix argument NEW, start one more session."
   :ensure nil
   :load-path ("lisp/podman-runner" "lisp/freezeman")
   :commands (freezeman)
-  :hook ((python-base-mode js-base-mode typescript-ts-base-mode)
-         . freezeman-eglot-setup))
+  :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
+          . freezeman-eglot-setup)
+         ((podman-runner-events-mode freezeman-log-buffer)
+          . my/so-long-minor-mode-keep-colors)))
 
 ;;; Late Init
 
