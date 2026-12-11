@@ -949,6 +949,7 @@ Also add its ideas.org and journal.org to the text search files."
           (let ((file (expand-file-name name directory)))
             (add-to-list 'org-agenda-text-search-extra-files file t))))))
 
+  ;; test/org-capture-tests.el tests the project tag.
   (defun my/org-capture-project-tag ()
     "Return \"  :TAG:\" for the project of the capture's original buffer.
 TAG is the project name with each character that Org does not allow
@@ -1027,8 +1028,8 @@ to the idea heading."
    (list (expand-file-name "cheatsheet.org" user-emacs-directory)))
   ;; lisp/cheatsheet-capture/cheatsheet-capture-tests.el tests template
   ;; "k", and test/org-capture-tests.el tests the region block of "i",
-  ;; "n" and "j".  The tests read the templates from this block, so run
-  ;; them after a change here.  The files of "i", "n" and "j" are relative to
+  ;; "n" and "j" and the project tag of "j".  The tests read the
+  ;; templates from this block, so run them after a change here.  The files of "i", "n" and "j" are relative to
   ;; `org-directory', so Org finds them at capture time.
   (org-capture-templates
    `(("k" "Key binding" table-line

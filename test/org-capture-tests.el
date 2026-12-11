@@ -1,9 +1,10 @@
-;;; org-capture-tests.el --- Tests for the region in idea and journal captures -*- lexical-binding: t -*-
+;;; org-capture-tests.el --- Tests for the idea and journal captures -*- lexical-binding: t -*-
 
 ;;; Commentary:
 
 ;; ERT tests for `my/org-capture-region-block' in the capture templates
-;; "i", "n" and "j" of the init.el block `org'.  The tests read the
+;; "i", "n" and "j", and for `my/org-capture-project-tag' in template
+;; "j", of the init.el block `org'.  The tests read the
 ;; block from init.el, so they test the real config without loading
 ;; all of init.el.  Each test captures into a temporary `org-directory'.
 ;;
@@ -68,6 +69,9 @@ Afterward, kill the buffers of the note files without saving them."
   `(let* ((temp-directory (make-temp-file "org-notes" t))
           (directory (file-name-as-directory temp-directory))
           (org-directory directory)
+          ;; `project-current' saves projects to the project list.
+          ;; Under emacs -Q that list is projects.eld in the repo.
+          (project-list-file (expand-file-name "projects.eld" directory))
           (ideas-file (expand-file-name "ideas.org" directory))
           (org-capture-templates (my/org-capture-tests--templates)))
      (with-temp-file ideas-file
@@ -118,7 +122,63 @@ KEYS and TEXT are as in `my/org-capture-tests--capture'."
           "    return \"100%\"\n")
   "Regexp for `my/org-capture-tests--code' after Org escapes it.")
 
+(defun my/org-capture-tests--make-project (parent name)
+  "Make a git project NAME in PARENT and return a file buffer in it."
+  (let* ((root-name (file-name-as-directory name))
+         (root (expand-file-name root-name parent))
+         (git-directory (expand-file-name ".git" root))
+         (source (expand-file-name "notes.txt" root)))
+    (make-directory git-directory t)
+    (with-temp-file source
+      (insert "text\n"))
+    (find-file-noselect source)))
+
+(defun my/org-capture-tests--project-tag (buffer)
+  "Call `my/org-capture-project-tag' as if a capture started in BUFFER."
+  (let ((org-capture-plist (list :original-buffer buffer)))
+    (my/org-capture-project-tag)))
+
 ;;;; Tests
+
+(ert-deftest my/org-capture-tests-project-tag ()
+  "The tag is the project name with characters not valid in a tag as _."
+  (my/org-capture-tests--with-notes
+    (let* ((buffer (my/org-capture-tests--make-project directory "my proj.el"))
+           (tag (my/org-capture-tests--project-tag buffer)))
+      (should (equal tag "  :my_proj_el:")))))
+
+(ert-deftest my/org-capture-tests-project-tag-keeps-valid-characters ()
+  "Letters, digits, _, @, # and % stay in the tag."
+  (my/org-capture-tests--with-notes
+    (let* ((buffer (my/org-capture-tests--make-project directory "a_1@b#c%"))
+           (tag (my/org-capture-tests--project-tag buffer)))
+      (should (equal tag "  :a_1@b#c%:")))))
+
+(ert-deftest my/org-capture-tests-project-tag-no-project ()
+  "Outside a project, the tag is empty."
+  (my/org-capture-tests--with-notes
+    (with-temp-buffer
+      (setq default-directory directory)
+      (let ((tag (my/org-capture-tests--project-tag (current-buffer))))
+        (should (equal tag ""))))))
+
+(ert-deftest my/org-capture-tests-project-tag-dead-buffer ()
+  "If the original buffer is gone, the tag is empty."
+  (let ((buffer (generate-new-buffer "dead")))
+    (kill-buffer buffer)
+    (let ((tag (my/org-capture-tests--project-tag buffer)))
+      (should (equal tag "")))))
+
+(ert-deftest my/org-capture-tests-journal-project-tag ()
+  "Template \"j\" puts the project tag on the heading."
+  (my/org-capture-tests--with-notes
+    (let ((buffer (my/org-capture-tests--make-project directory "freezeman")))
+      (with-current-buffer buffer
+        (my/org-capture-tests--capture "j" "Fixed the import")))
+    (let ((text (my/org-capture-tests--text "journal.org")))
+      (should (string-match-p
+               "^\\*\\*\\*\\* [0-9][0-9]:[0-9][0-9] Fixed the import +:freezeman:$"
+               text)))))
 
 (ert-deftest my/org-capture-tests-src-language ()
   "The language is the mode name.  A mode that is not for code has none."
