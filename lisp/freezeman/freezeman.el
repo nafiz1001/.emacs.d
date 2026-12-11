@@ -12,11 +12,11 @@
 ;;
 ;; - `freezeman-manage-runserver': Django development server
 ;;   ("python manage.py runserver").
-;; - `freezeman-npm-start': "npm start" in the frontend.
-;; - `freezeman-npm-ci': "npm ci" in the frontend.  frontend/node_modules
-;;   of `dev' is the volume frontend_node_modules, so "npm start" needs
-;;   it once for a new volume, and again after a change to
-;;   package-lock.json.
+;; - `freezeman-npm-start': "npm start" in the frontend.  It runs "npm
+;;   ci" first if the packages are not installed, for example in a new
+;;   volume frontend_node_modules (frontend/node_modules of `dev').
+;; - `freezeman-npm-ci': "npm ci" in the frontend.  Run it after a
+;;   change to package-lock.json.
 ;; - `freezeman-manage-shell': Django shell in an inferior Python buffer.
 ;; - `freezeman-manage-shell-eval': evaluate a Python expression, for
 ;;   example a QuerySet, in that shell.  Return its repr text, or the
@@ -298,11 +298,22 @@ The tools are the language servers and eslint_d."
   (freezeman--dev-exec stack "python" "backend/manage.py" "runserver"
                        "127.0.0.1:8001"))
 
-;; 0.0.0.0, because web-dev connects to the container IP.
+;; frontend/node_modules is a volume mount point, so it always exists.
+;; npm writes node_modules/.package-lock.json at the end of an install,
+;; so an empty or half-installed volume does not have it.  sh reads
+;; "A || B && C" as "(A || B) && C": a failed npm ci stops npm start.
+;; No double quotes, because `async-shell-command' quotes the script for
+;; cmd.exe on native Windows.  0.0.0.0, because web-dev connects to the
+;; container IP.  lisp/freezeman/freezeman-tests.el tests this script.
+(defconst freezeman--npm-start-script
+  "[ -e frontend/node_modules/.package-lock.json ] || npm --prefix frontend ci && exec npm --prefix frontend start -- --host 0.0.0.0"
+  "Shell script that runs \"npm start\" of the frontend in `dev'.
+It runs \"npm ci\" first if the frontend packages are not installed.")
+
 (defun freezeman--npm-start-command (stack)
-  "Return the command that runs \"npm start\" of the frontend in `dev'."
-  (freezeman--dev-exec stack "npm" "--prefix" "frontend" "start" "--"
-                       "--host" "0.0.0.0"))
+  "Return the command that runs \"npm start\" of the frontend in `dev'.
+The command runs \"npm ci\" first if the packages are not installed."
+  (freezeman--dev-exec stack "sh" "-c" freezeman--npm-start-script))
 
 (defun freezeman--npm-ci-command (stack)
   "Return the command that runs \"npm ci\" of the frontend in `dev' of STACK."
@@ -1000,8 +1011,9 @@ Kill the buffer of an earlier server first."
 ;;;###autoload
 (defun freezeman-npm-start ()
   "Run \"npm start\" in the Freezeman frontend.
-Kill the buffer of an earlier run first.  It needs the packages that
-`freezeman-npm-ci' installs."
+Kill the buffer of an earlier run first.  If the packages are not
+installed, run \"npm ci\" first.  After a change to package-lock.json,
+run `freezeman-npm-ci'."
   (interactive)
   (let* ((root (freezeman--root))
          (default-directory root)

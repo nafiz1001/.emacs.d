@@ -220,8 +220,8 @@ A relative extra file is relative to the root."
                                   "runserver" "127.0.0.1:8001"))))
     (should (equal (podman-runner-command-words
                     (freezeman--npm-start-command stack))
-                   (append head '("exec" "dev" "npm" "--prefix" "frontend"
-                                  "start" "--" "--host" "0.0.0.0"))))
+                   (append head (list "exec" "dev" "sh" "-c"
+                                      freezeman--npm-start-script))))
     (should (equal (podman-runner-command-words
                     (freezeman--npm-ci-command stack))
                    (append head '("exec" "-T" "dev" "npm" "--prefix"
@@ -397,12 +397,70 @@ A relative extra file is relative to the root."
 (ert-deftest freezeman-tests-npm-start-command ()
   (let* ((system-type 'gnu/linux)
          (freezeman-project-root "/srv/freezeman")
-         (calls (freezeman-tests--with-stubs (freezeman-npm-start))))
+         (calls (freezeman-tests--with-stubs (freezeman-npm-start)))
+         (script (shell-quote-argument freezeman--npm-start-script))
+         (expected (concat "podman-compose -f /srv/freezeman/oci/compose.prod.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev sh -c "
+                           script)))
     (should (equal (car (freezeman-tests--calls-of 'async-shell-command calls))
-                   '(async-shell-command
-                     "podman-compose -f /srv/freezeman/oci/compose.prod.yaml -f /srv/freezeman/oci/compose.dev.yaml exec dev npm --prefix frontend start -- --host 0.0.0.0"
-                     "npm start"
-                     "/srv/freezeman/")))))
+                   (list 'async-shell-command expected "npm start"
+                         "/srv/freezeman/")))))
+
+(ert-deftest freezeman-tests-npm-start-command-windows ()
+  "cmd.exe gets the script as one argument with no inner double quote.
+See `freezeman-tests-manage-runserver-command-windows' for the stubs."
+  (cl-letf (((symbol-function 'w32-shell-dos-semantics) (lambda () t)))
+    (let* ((freezeman-project-root "/srv/freezeman")
+           (calls (freezeman-tests--with-stubs
+                   (let ((system-type 'windows-nt))
+                     (freezeman-npm-start))))
+           (call (car (freezeman-tests--calls-of 'async-shell-command calls)))
+           (command (nth 1 call))
+           (script-argument (concat "\"" freezeman--npm-start-script "\""))
+           (inner-quote (string-search "\"" freezeman--npm-start-script)))
+      (should-not inner-quote)
+      (should (string-suffix-p script-argument command)))))
+
+(ert-deftest freezeman-tests-npm-start-script ()
+  "The script runs npm ci only if the packages are not installed, and
+npm start only if npm ci works."
+  (skip-unless (executable-find "sh"))
+  (let* ((dir (make-temp-file "freezeman-tests-npm-start-" t))
+         (bin (file-name-concat dir "bin"))
+         (modules (file-name-concat dir "frontend" "node_modules"))
+         (lock (file-name-concat modules ".package-lock.json"))
+         (npm (file-name-concat bin "npm"))
+         (shell (executable-find "sh"))
+         ;; PATH has only the fake npm.
+         (path-entry (concat "PATH=" bin))
+         (process-environment (cons path-entry process-environment))
+         (default-directory (file-name-as-directory dir))
+         (start "--prefix frontend start -- --host 0.0.0.0\n")
+         (ci "--prefix frontend ci\n"))
+    (unwind-protect
+        (progn
+          (make-directory bin)
+          (make-directory modules t)
+          ;; The empty volume: npm ci, then npm start.
+          (pcase-dolist (`(,lock-exists ,ci-status ,expected)
+                         `((nil 0 ,(concat ci start))
+                           (nil 1 ,ci)
+                           (t 0 ,start)))
+            (if lock-exists
+                (with-temp-file lock (insert "{}"))
+              (when (file-exists-p lock)
+                (delete-file lock)))
+            ;; The fake npm prints its arguments.  Its ci exits with
+            ;; CI-STATUS.
+            (let ((status (number-to-string ci-status)))
+              (with-temp-file npm
+                (insert "#!" shell "\necho \"$*\"\n"
+                        "[ \"$3\" = ci ] && exit " status "\nexit 0\n")))
+            (set-file-modes npm #o755)
+            (with-temp-buffer
+              (call-process shell nil t nil "-c" freezeman--npm-start-script)
+              (let ((output (buffer-string)))
+                (should (equal output expected))))))
+      (delete-directory dir t))))
 
 (ert-deftest freezeman-tests-manage-shell-command ()
   "The shell command, and the temporary files in the checkout."
