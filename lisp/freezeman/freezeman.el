@@ -13,6 +13,10 @@
 ;; - `freezeman-manage-runserver': Django development server
 ;;   ("python manage.py runserver").
 ;; - `freezeman-npm-start': "npm start" in the frontend.
+;; - `freezeman-npm-ci': "npm ci" in the frontend.  frontend/node_modules
+;;   of `dev' is the volume frontend_node_modules, so "npm start" needs
+;;   it once for a new volume, and again after a change to
+;;   package-lock.json.
 ;; - `freezeman-manage-shell': Django shell in an inferior Python buffer.
 ;; - `freezeman-manage-shell-eval': evaluate a Python expression, for
 ;;   example a QuerySet, in that shell.  Return its repr text, or the
@@ -299,6 +303,10 @@ The tools are the language servers and eslint_d."
   "Return the command that runs \"npm start\" of the frontend in `dev'."
   (freezeman--dev-exec stack "npm" "--prefix" "frontend" "start" "--"
                        "--host" "0.0.0.0"))
+
+(defun freezeman--npm-ci-command (stack)
+  "Return the command that runs \"npm ci\" of the frontend in `dev' of STACK."
+  (freezeman--dev-exec-no-pty stack "npm" "--prefix" "frontend" "ci"))
 
 ;; exec gives the container a TTY with echo on, so python.el would read
 ;; its own input back as output.
@@ -667,6 +675,15 @@ output."
     (message "Installing the Freezeman language servers failed.  See the buffer %s"
              buffer-name)))
 
+(defun freezeman--npm-ci-report (succeeded buffer-name)
+  "Tell the user how the install of the frontend packages ended.
+SUCCEEDED is non-nil if it worked.  BUFFER-NAME is the buffer of the
+output."
+  (if succeeded
+      (message "Freezeman frontend packages installed.  Run npm start")
+    (message "Installing the Freezeman frontend packages failed.  See the buffer %s"
+             buffer-name)))
+
 (defun freezeman--eslint-position (line column)
   "Return the position of the 1-based LINE and COLUMN of ESLint.
 Stay on LINE if COLUMN is after its end."
@@ -983,7 +1000,8 @@ Kill the buffer of an earlier server first."
 ;;;###autoload
 (defun freezeman-npm-start ()
   "Run \"npm start\" in the Freezeman frontend.
-Kill the buffer of an earlier run first."
+Kill the buffer of an earlier run first.  It needs the packages that
+`freezeman-npm-ci' installs."
   (interactive)
   (let* ((root (freezeman--root))
          (default-directory root)
@@ -1145,6 +1163,37 @@ EVENT is an event of the run."
      (let ((succeeded (eql status 0)))
        (freezeman--install-tools-report succeeded
                                         freezeman--install-tools-buffer)))))
+
+;; lisp/freezeman/freezeman-tests.el tests the npm ci functions.
+
+(defconst freezeman--npm-ci-buffer "*freezeman npm ci*"
+  "Name of the buffer of the output of `freezeman-npm-ci'.")
+
+;;;###autoload
+(defun freezeman-npm-ci ()
+  "Install the packages of the Freezeman frontend in `dev' with \"npm ci\".
+npm installs them into the volume of frontend/node_modules of
+oci/compose.dev.yaml.  The output is in the buffer *freezeman npm ci*.
+Emacs does not wait for npm."
+  (interactive)
+  (let* ((root (freezeman--root))
+         (default-directory root)
+         (stack (freezeman--current-dev-stack root))
+         (command (freezeman--npm-ci-command stack)))
+    (freezeman--ensure-dev root)
+    (message "Installing the Freezeman frontend packages in dev...")
+    (let ((run (podman-runner-run-comint
+                command :buffer freezeman--npm-ci-buffer
+                :detail "(dev)" :type 'pipe :display #'display-buffer)))
+      (podman-runner-subscribe run #'freezeman--on-npm-ci-event))))
+
+(defun freezeman--on-npm-ci-event (_run event)
+  "Report the end of the npm run of `freezeman-npm-ci'.
+EVENT is an event of the run."
+  (pcase event
+    (`(:ended ,status)
+     (let ((succeeded (eql status 0)))
+       (freezeman--npm-ci-report succeeded freezeman--npm-ci-buffer)))))
 
 (defun freezeman--check-tools (root)
   "Signal a `user-error' if a tool is missing in `dev' of ROOT.
@@ -1791,6 +1840,7 @@ the application its development settings after it."
     ("e" "Eval in the Django shell" freezeman-manage-shell-eval)]
    ["Tools"
     ("i" "Install the language servers" freezeman-install-tools)
+    ("c" "Install the frontend packages (npm ci)" freezeman-npm-ci)
     ("p" "Podman..." freezeman-podman)
     ("t" "Tests (pytest)..." freezeman-pytest)
     ("E" "Events buffer" freezeman-podman-events-buffer)]])

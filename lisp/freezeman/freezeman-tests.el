@@ -222,6 +222,10 @@ A relative extra file is relative to the root."
                     (freezeman--npm-start-command stack))
                    (append head '("exec" "dev" "npm" "--prefix" "frontend"
                                   "start" "--" "--host" "0.0.0.0"))))
+    (should (equal (podman-runner-command-words
+                    (freezeman--npm-ci-command stack))
+                   (append head '("exec" "-T" "dev" "npm" "--prefix"
+                                  "frontend" "ci"))))
     (should (equal (butlast (podman-runner-command-words
                              (freezeman--django-shell-command stack)))
                    (append head '("exec" "dev" "sh" "-c"))))
@@ -581,6 +585,37 @@ A relative extra file is relative to the root."
     (should (eq (plist-get arguments :sentinel) #'podman-runner--sentinel)))
   (kill-buffer "*freezeman install tools*"))
 
+(ert-deftest freezeman-tests-npm-ci ()
+  "npm ci runs in `dev' as a process, and Emacs does not wait for it."
+  (let* ((freezeman-project-root "/srv/freezeman")
+         (display-buffer-alist '((".*" display-buffer-no-window)))
+         (calls (freezeman-tests--with-stubs (freezeman-npm-ci)))
+         (processes (freezeman-tests--calls-of 'make-process calls))
+         (process-count (length processes))
+         (arguments (cdar processes)))
+    (should (= process-count 1))
+    (should (equal (plist-get arguments :command)
+                   '("podman-compose"
+                     "-f" "/srv/freezeman/oci/compose.prod.yaml"
+                     "-f" "/srv/freezeman/oci/compose.dev.yaml"
+                     "exec" "-T" "dev" "npm" "--prefix" "frontend" "ci")))
+    (should (eq (plist-get arguments :sentinel) #'podman-runner--sentinel)))
+  (kill-buffer "*freezeman npm ci*"))
+
+(ert-deftest freezeman-tests-npm-ci-report ()
+  "The end of npm ci says if the frontend packages are installed."
+  (let ((messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest _args)
+                 (push format-string messages))))
+      (freezeman--on-npm-ci-event nil '(:stderr "x"))
+      (freezeman--on-npm-ci-event nil '(:ended 0))
+      (freezeman--on-npm-ci-event nil '(:ended 1)))
+    (setq messages (nreverse messages))
+    (should (= (length messages) 2))
+    (should (string-match-p "installed" (nth 0 messages)))
+    (should (string-match-p "failed" (nth 1 messages)))))
+
 (ert-deftest freezeman-tests-install-tools-report ()
   "The end of the install says if the language servers are installed."
   (let ((messages nil))
@@ -919,6 +954,7 @@ their command."
                    (freezeman "s" freezeman-manage-shell)
                    (freezeman "e" freezeman-manage-shell-eval)
                    (freezeman "i" freezeman-install-tools)
+                   (freezeman "c" freezeman-npm-ci)
                    (freezeman "p" freezeman-podman)
                    (freezeman "t" freezeman-pytest)
                    (freezeman-pytest "a" freezeman-pytest-all)
