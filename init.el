@@ -1028,7 +1028,7 @@ to the idea heading."
    (list (expand-file-name "cheatsheet.org" user-emacs-directory)))
   ;; lisp/cheatsheet-capture/cheatsheet-capture-tests.el tests template
   ;; "k", and test/org-capture-tests.el tests the region block of "i",
-  ;; "n" and "j" and the project tag of "j".  The tests read the
+  ;; "n" and "j" and the project tag of "i" and "j".  The tests read the
   ;; templates from this block, so run them after a change here.  The files of "i", "n" and "j" are relative to
   ;; `org-directory', so Org finds them at capture time.
   (org-capture-templates
@@ -1039,7 +1039,7 @@ to the idea heading."
       (function cheatsheet-capture-row))
      ("i" "Idea" entry
       (file "ideas.org")
-      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n%(my/org-capture-region-block)** Why\n** Notes\n** Next steps"
+      "* %?%(my/org-capture-project-tag)\n:PROPERTIES:\n:CREATED: %U\n:END:\n%(my/org-capture-region-block)** Why\n** Notes\n** Next steps"
       :empty-lines 1)
      ("n" "Note on idea" entry
       (file+function "ideas.org" my/org-capture-goto-idea-notes)

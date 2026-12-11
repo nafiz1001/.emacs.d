@@ -3,8 +3,8 @@
 ;;; Commentary:
 
 ;; ERT tests for `my/org-capture-region-block' in the capture templates
-;; "i", "n" and "j", and for `my/org-capture-project-tag' in template
-;; "j", of the init.el block `org'.  The tests read the
+;; "i", "n" and "j", and for `my/org-capture-project-tag' in templates
+;; "i" and "j", of the init.el block `org'.  The tests read the
 ;; block from init.el, so they test the real config without loading
 ;; all of init.el.  Each test captures into a temporary `org-directory'.
 ;;
@@ -99,6 +99,8 @@ Answer \"Old idea\" if the template asks for an idea."
   "Select all of `my/org-capture-tests--code' in MODE and capture.
 KEYS and TEXT are as in `my/org-capture-tests--capture'."
   (with-temp-buffer
+    ;; Outside a project, so the heading gets no project tag.
+    (setq default-directory org-directory)
     (insert my/org-capture-tests--code)
     (funcall mode)
     (transient-mark-mode 1)
@@ -169,6 +171,28 @@ KEYS and TEXT are as in `my/org-capture-tests--capture'."
     (let ((tag (my/org-capture-tests--project-tag buffer)))
       (should (equal tag "")))))
 
+(ert-deftest my/org-capture-tests-idea-project-tag ()
+  "Template \"i\" puts the project tag on the idea heading."
+  (my/org-capture-tests--with-notes
+    (let ((buffer (my/org-capture-tests--make-project directory "freezeman")))
+      (with-current-buffer buffer
+        (my/org-capture-tests--capture "i" "Pitch an audit log")))
+    (let ((text (my/org-capture-tests--text "ideas.org")))
+      (should (string-match-p
+               "^\\* Pitch an audit log +:freezeman:\n:PROPERTIES:\n"
+               text)))))
+
+(ert-deftest my/org-capture-tests-idea-no-project-tag ()
+  "Template \"i\" outside a project makes an idea heading with no tag."
+  (my/org-capture-tests--with-notes
+    (with-temp-buffer
+      (setq default-directory directory)
+      (my/org-capture-tests--capture "i" "Learn Nextflow plugins"))
+    (let ((text (my/org-capture-tests--text "ideas.org")))
+      (should (string-match-p
+               "^\\* Learn Nextflow plugins\n:PROPERTIES:\n"
+               text)))))
+
 (ert-deftest my/org-capture-tests-journal-project-tag ()
   "Template \"j\" puts the project tag on the heading."
   (my/org-capture-tests--with-notes
@@ -191,8 +215,7 @@ KEYS and TEXT are as in `my/org-capture-tests--capture'."
   (my/org-capture-tests--with-notes
     (my/org-capture-tests--capture-region #'python-mode "j" "Found the bug")
     (let* ((text (my/org-capture-tests--text "journal.org"))
-           ;; [^\n]* allows the project tag of the test's directory.
-           (expected (concat "Found the bug[^\n]*\n\n"
+           (expected (concat "Found the bug\n\n"
                              "#\\+begin_src python\n"
                              my/org-capture-tests--escaped-code
                              "#\\+end_src$")))
