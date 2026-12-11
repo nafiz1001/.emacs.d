@@ -981,7 +981,7 @@ in a tag changed to _.  Return \"\" if the buffer is not in a project."
       (function cheatsheet-capture-row))
      ("i" "Idea" entry
       (file "ideas.org")
-      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n** Why\n** Questions\n** Findings\n** Next steps"
+      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n** Why\n** Notes\n** Next steps"
       :empty-lines 1)
      ("j" "Journal" entry
       (file+olp+datetree "journal.org")
