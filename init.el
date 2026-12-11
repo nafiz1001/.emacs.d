@@ -1064,6 +1064,14 @@ to the idea heading."
   :config
   (my/org-use-notes-directory))
 
+;; Org makes the mode name from the language: "json" gives json-mode.
+;; Emacs has no json-mode.  js-json-mode is built in, and
+;; `treesit-enabled-modes' remaps it to json-ts-mode.
+(use-package org-src
+  :ensure nil
+  :config
+  (add-to-list 'org-src-lang-modes '("json" . js-json)))
+
 ;;; Commands
 
 (defun unhighlight-all ()
