@@ -826,6 +826,10 @@ npm start only if npm ci works."
           (should-not (freezeman-flymake-eslint-setup))
           (setq buffer-file-name nil))))))
 
+(ert-deftest freezeman-tests-flymake-eslint-always-safe ()
+  "Flymake runs the backend in files outside `trusted-content'."
+  (should (function-get #'freezeman-flymake-eslint 'flymake-always-safe)))
+
 (defconst freezeman-tests--eslint-output
   (json-serialize
    [(:filePath "/x/a.js"

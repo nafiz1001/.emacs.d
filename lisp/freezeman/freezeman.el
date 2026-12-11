@@ -1381,6 +1381,12 @@ Call REPORT-FN with the diagnostics."
         (process-send-region process (point-min) (point-max)))
       (process-send-eof process))))
 
+;; Emacs 31 Flymake runs a backend only in `trusted-content' files.
+;; ESLint loads the config of the project, but it runs in `dev', which
+;; already runs the code of the project.
+;; Test: `freezeman-tests-flymake-eslint-always-safe'.
+(put 'freezeman-flymake-eslint 'flymake-always-safe t)
+
 (defun freezeman--parse-eslint-output (buffer)
   "Return the parsed JSON in BUFFER, the output of ESLint."
   (with-current-buffer buffer
