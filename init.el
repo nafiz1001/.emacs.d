@@ -962,6 +962,62 @@ in a tag changed to _.  Return \"\" if the buffer is not in a project."
                  (tag (replace-regexp-in-string "[^[:alnum:]_@#%]" "_" name)))
             (concat "  :" tag ":"))
         "")))
+
+  ;; test/org-capture-tests.el tests the region block of the capture
+  ;; templates "i", "n" and "j".
+  (defun my/org-src-language (mode)
+    "Return the Org source block language for major MODE, or nil.
+Return nil if MODE is not a programming mode.  The language is the
+mode name without \"-ts-mode\" or \"-mode\", for example \"python\"
+for `python-ts-mode'."
+    (when (provided-mode-derived-p mode 'prog-mode)
+      (let ((mode-name-string (symbol-name mode)))
+        (replace-regexp-in-string "\\(-ts\\)?-mode\\'" "" mode-name-string))))
+
+  (defun my/org-capture-region-block ()
+    "Return the region of the capture as an Org block, or \"\" if none.
+The block is a source block in the language of the capture's original
+buffer if that buffer is in a programming mode, else a quote block."
+    (let ((region (org-capture-get :initial)))
+      (if (or (null region) (string-empty-p region))
+          ""
+        (let* ((buffer (org-capture-get :original-buffer))
+               (mode (and (buffer-live-p buffer)
+                          (buffer-local-value 'major-mode buffer)))
+               (language (and mode (my/org-src-language mode)))
+               ;; Escape lines that start with * or #+, so Org does not
+               ;; read them as headings or keywords.
+               (escaped (org-escape-code-in-string region))
+               (body (string-trim-right escaped)))
+          (if language
+              (format "#+begin_src %s\n%s\n#+end_src\n" language body)
+            (format "#+begin_quote\n%s\n#+end_quote\n" body))))))
+
+  (defun my/org-idea-files ()
+    "Return a list with the file of the idea capture template."
+    ;; Refile expands relative names against `default-directory', not
+    ;; `org-directory', so give it an absolute name.
+    (list (expand-file-name "ideas.org" org-directory)))
+
+  (defun my/org-capture-goto-idea-notes ()
+    "Prompt for an idea in the current buffer and go to its Notes heading.
+An idea is a top-level heading.  If the idea has no Notes heading, go
+to the idea heading."
+    (let* ((ideas (org-map-entries
+                   (lambda ()
+                     (cons (org-get-heading t t t t) (point)))
+                   "LEVEL=1"))
+           (title (if ideas
+                      (completing-read "Idea: " ideas nil t)
+                    (user-error "No ideas in %s" (buffer-name))))
+           (idea (assoc title ideas)))
+      (goto-char (cdr idea))
+      (let ((subtree-end (save-excursion
+                           (org-end-of-subtree t t)))
+            (notes-regexp (format org-complex-heading-regexp-format
+                                  "Notes")))
+        (when (re-search-forward notes-regexp subtree-end t)
+          (forward-line 0)))))
   :bind (("C-c c" . org-capture)
          ("C-c a" . org-agenda))
   :custom
@@ -970,8 +1026,9 @@ in a tag changed to _.  Return \"\" if the buffer is not in a project."
   (org-agenda-text-search-extra-files
    (list (expand-file-name "cheatsheet.org" user-emacs-directory)))
   ;; lisp/cheatsheet-capture/cheatsheet-capture-tests.el tests template
-  ;; "k".  The tests read it from this block, so run them after a
-  ;; change here.  The files of "i" and "j" are relative to
+  ;; "k", and test/org-capture-tests.el tests the region block of "i",
+  ;; "n" and "j".  The tests read the templates from this block, so run
+  ;; them after a change here.  The files of "i", "n" and "j" are relative to
   ;; `org-directory', so Org finds them at capture time.
   (org-capture-templates
    `(("k" "Key binding" table-line
@@ -981,11 +1038,20 @@ in a tag changed to _.  Return \"\" if the buffer is not in a project."
       (function cheatsheet-capture-row))
      ("i" "Idea" entry
       (file "ideas.org")
-      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n** Why\n** Notes\n** Next steps"
+      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n%(my/org-capture-region-block)** Why\n** Notes\n** Next steps"
       :empty-lines 1)
+     ("n" "Note on idea" entry
+      (file+function "ideas.org" my/org-capture-goto-idea-notes)
+      "* %?\n%U\n%a\n%(my/org-capture-region-block)")
      ("j" "Journal" entry
       (file+olp+datetree "journal.org")
-      "* %<%H:%M> %?%(my/org-capture-project-tag)\n%a")))
+      "* %<%H:%M> %?%(my/org-capture-project-tag)\n%a\n%(my/org-capture-region-block)")))
+  ;; Refile (C-c C-w) moves entries, for example from journal.org, into
+  ;; an idea or its Notes heading.  The outline path ("Idea/Notes")
+  ;; tells the Notes headings of the ideas apart.
+  (org-refile-targets '((my/org-idea-files :maxlevel . 2)))
+  (org-refile-use-outline-path t)
+  (org-outline-path-complete-in-steps nil)
   :hook (org-mode . visual-line-mode)
   :config
   (my/org-use-notes-directory))
