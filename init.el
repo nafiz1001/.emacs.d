@@ -930,6 +930,38 @@ With prefix argument NEW, start one more session."
 ;; Notes, tasks and agenda.
 (use-package org
   :ensure nil
+  :preface
+  (defun my/org-notes-directory ()
+    "Return ~/Documents/Org if it exists, else nil."
+    (let ((directory (expand-file-name "~/Documents/Org")))
+      (and (file-directory-p directory)
+           directory)))
+
+  (defun my/org-use-notes-directory ()
+    "Use `my/org-notes-directory' as `org-directory' if it exists.
+Also add its ideas.org and journal.org to the text search files."
+    ;; Another machine can lack the directory.  Then keep the Org
+    ;; default, ~/org.
+    (let ((directory (my/org-notes-directory)))
+      (when directory
+        (setopt org-directory directory)
+        (dolist (name '("ideas.org" "journal.org"))
+          (let ((file (expand-file-name name directory)))
+            (add-to-list 'org-agenda-text-search-extra-files file t))))))
+
+  (defun my/org-capture-project-tag ()
+    "Return \"  :TAG:\" for the project of the capture's original buffer.
+TAG is the project name with each character that Org does not allow
+in a tag changed to _.  Return \"\" if the buffer is not in a project."
+    (let* ((buffer (org-capture-get :original-buffer))
+           (project (and (buffer-live-p buffer)
+                         (with-current-buffer buffer
+                           (project-current)))))
+      (if project
+          (let* ((name (project-name project))
+                 (tag (replace-regexp-in-string "[^[:alnum:]_@#%]" "_" name)))
+            (concat "  :" tag ":"))
+        "")))
   :bind (("C-c c" . org-capture)
          ("C-c a" . org-agenda))
   :custom
@@ -939,14 +971,24 @@ With prefix argument NEW, start one more session."
    (list (expand-file-name "cheatsheet.org" user-emacs-directory)))
   ;; lisp/cheatsheet-capture/cheatsheet-capture-tests.el tests template
   ;; "k".  The tests read it from this block, so run them after a
-  ;; change here.
+  ;; change here.  The files of "i" and "j" are relative to
+  ;; `org-directory', so Org finds them at capture time.
   (org-capture-templates
    `(("k" "Key binding" table-line
       (file+function
        ,(expand-file-name "cheatsheet.org" user-emacs-directory)
        cheatsheet-capture-goto-section)
-      (function cheatsheet-capture-row))))
-  :hook (org-mode . visual-line-mode))
+      (function cheatsheet-capture-row))
+     ("i" "Idea" entry
+      (file "ideas.org")
+      "* %?\n:PROPERTIES:\n:CREATED: %U\n:END:\n** Why\n** Questions\n** Findings\n** Next steps"
+      :empty-lines 1)
+     ("j" "Journal" entry
+      (file+olp+datetree "journal.org")
+      "* %<%H:%M> %?%(my/org-capture-project-tag)\n%a")))
+  :hook (org-mode . visual-line-mode)
+  :config
+  (my/org-use-notes-directory))
 
 ;;; Commands
 
