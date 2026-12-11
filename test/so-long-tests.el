@@ -5,6 +5,11 @@
 ;; ERT tests for `my/so-long-minor-mode-keep-colors' in the init.el
 ;; block `so-long'.
 ;;
+;; The test `my/so-long-tests-upstream-turns-off-font-lock' is a canary.
+;; It runs so-long without the workaround and passes while so-long
+;; turns off font-lock.  If it fails, remove the workaround and the
+;; tests.
+;;
 ;; Run:
 ;;   emacs -Q --batch -l test/so-long-tests.el \
 ;;     -f ert-run-tests-batch-and-exit
@@ -60,9 +65,12 @@ the mode variable and records the calls of the mode function."
       (should-not display-line-numbers-mode)
       (should buffer-read-only))))
 
-(ert-deftest my/so-long-tests-plain-mode-turns-off-font-lock ()
-  "Control: plain `so-long-minor-mode' calls (font-lock-mode 0).
-This shows that `my/so-long-tests-keep-colors' sees the call."
+(ert-deftest my/so-long-tests-upstream-turns-off-font-lock ()
+  "Canary: plain `so-long-minor-mode' calls (font-lock-mode 0).
+This also shows that `my/so-long-tests-keep-colors' sees the call.
+If this fails, upstream keeps font-lock on.  Remove
+`my/so-long-minor-mode-keep-colors' in the init.el block `so-long',
+its tests and this test."
   (my/so-long-tests--in-log-buffer
     (let ((font-lock-calls nil))
       (setq-local font-lock-mode t)
