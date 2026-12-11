@@ -77,6 +77,13 @@
   (auto-revert-verbose nil)
   ;; Also Dired and other non-file buffers.
   (global-auto-revert-non-file-buffers t)
+  ;; Visit the target of a symlink.  Else a file under a symlinked
+  ;; directory (~/.config/emacs links to this repo) never reverts:
+  ;; file-notify watches the link itself (inotify `dont-follow'), so
+  ;; changes in the target directory send no event.  With a watch,
+  ;; auto-revert does not poll the buffer.
+  ;; test/autorevert-tests.el tests this.
+  (find-file-visit-truename t)
   (global-auto-revert-mode t))
 
 ;; Keeps Emacs fast in files with very long lines.
