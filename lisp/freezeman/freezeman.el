@@ -65,6 +65,27 @@
 ;; `freezeman-install-tools'.  If one is missing, `freezeman-eglot-contact'
 ;; signals an error.
 ;;
+;; Stopping the processes of `dev' and `db'
+;; ----------------------------------------
+;;
+;; Killing the "podman-compose exec" client on the host does not signal
+;; the process in the container.  So the long commands (the server, npm
+;; start, the Django shell, pytest, the language servers, psql, the
+;; installs and the exec of the podman menu) have a podman-runner id.
+;; When Emacs exits, or the buffer of such a process is killed,
+;; podman-runner runs one more exec that stops the processes with this
+;; id in the container.  See "Tracked exec commands" in the Commentary
+;; of podman-runner.el.  The lookups, ESLint, the restore steps, the
+;; TRAMP shell and "run" of the menu are not tracked.
+;;
+;; Known limits:
+;; - `compile' and `recompile' delete the old pytest process without a
+;;   buffer kill, so the old pytest runs in `dev' until it ends.
+;; - Each command has a fixed id.  Two Emacs instances on one checkout
+;;   share the ids, so a stop in one also stops the command of the other.
+;; - If Emacs crashes or gets SIGKILL, no hook runs.  Stop the processes
+;;   by hand: "podman-compose ... restart dev".
+;;
 ;; The commands find the checkout as follows:
 ;; 1. If `freezeman-project-root' is set, they use it.
 ;; 2. Else, they use the root of the current project if it is a
@@ -265,17 +286,25 @@ stack has no \"dev\" service for them to override."
 
 ;;;;; Commands
 
-(defun freezeman--dev-exec (stack &rest args)
-  "Return the command that runs ARGS in `dev' of STACK, with a pty."
-  (podman-runner-exec stack :service "dev" :command args))
+;; ID is a podman-runner id, or nil for a short command that nothing
+;; stops.  With an id, Emacs stops the processes of the command in `dev'
+;; when Emacs exits or the buffer of the process dies.  See "Tracked
+;; exec commands" in lisp/podman-runner/podman-runner.el.
+;; lisp/freezeman/freezeman-tests.el tests the ids and the calls of
+;; `podman-runner-track' ("Tracked commands").
+(defun freezeman--dev-exec (stack id &rest args)
+  "Return the command that runs ARGS in `dev' of STACK, with a pty.
+ID is the id of the command or nil."
+  (podman-runner-exec stack :service "dev" :command args :id id))
 
-(defun freezeman--dev-exec-no-pty (stack &rest args)
-  "Return the command that runs ARGS in `dev' of STACK, with no pty."
-  (podman-runner-exec stack :service "dev" :tty nil :command args))
+(defun freezeman--dev-exec-no-pty (stack id &rest args)
+  "Return the command that runs ARGS in `dev' of STACK, with no pty.
+ID is the id of the command or nil."
+  (podman-runner-exec stack :service "dev" :tty nil :command args :id id))
 
 (defun freezeman--mount-check-command (stack root)
   "Return the command that checks that `dev' of STACK sees the directory ROOT."
-  (freezeman--dev-exec-no-pty stack "test" "-d" root))
+  (freezeman--dev-exec-no-pty stack nil "test" "-d" root))
 
 (defun freezeman--tools-check-command (stack)
   "Return the command that checks the tools in `dev' of STACK.
@@ -283,19 +312,21 @@ The tools are the language servers and eslint_d."
   (let ((script (freezeman--concat "command -v basedpyright-langserver"
                                    " && command -v typescript-language-server"
                                    " && command -v eslint_d")))
-    (freezeman--dev-exec-no-pty stack "sh" "-c" script)))
+    (freezeman--dev-exec-no-pty stack nil "sh" "-c" script)))
 
 ;; A list of words, not a shell command, so that no shell of the host
 ;; reads the script.  sh runs in the Linux container.
 (defun freezeman--install-tools-command (stack)
   "Return the command that installs the language servers in `dev' of STACK."
-  (freezeman--dev-exec-no-pty stack "sh" "-c" freezeman--install-tools-script))
+  (freezeman--dev-exec-no-pty stack "freezeman-install-tools"
+                              "sh" "-c" freezeman--install-tools-script))
 
 ;; uwsgi in `dev' forwards each request of web-dev to this address
 ;; (oci/backend/uwsgi.dev.ini of the checkout).
 (defun freezeman--runserver-command (stack)
   "Return the command that runs the Django development server in `dev'."
-  (freezeman--dev-exec stack "python" "backend/manage.py" "runserver"
+  (freezeman--dev-exec stack "freezeman-runserver"
+                       "python" "backend/manage.py" "runserver"
                        "127.0.0.1:8001"))
 
 ;; frontend/node_modules is a volume mount point, so it always exists.
@@ -313,17 +344,19 @@ It runs \"npm ci\" first if the frontend packages are not installed.")
 (defun freezeman--npm-start-command (stack)
   "Return the command that runs \"npm start\" of the frontend in `dev'.
 The command runs \"npm ci\" first if the packages are not installed."
-  (freezeman--dev-exec stack "sh" "-c" freezeman--npm-start-script))
+  (freezeman--dev-exec stack "freezeman-npm-start"
+                       "sh" "-c" freezeman--npm-start-script))
 
 (defun freezeman--npm-ci-command (stack)
   "Return the command that runs \"npm ci\" of the frontend in `dev' of STACK."
-  (freezeman--dev-exec-no-pty stack "npm" "--prefix" "frontend" "ci"))
+  (freezeman--dev-exec-no-pty stack "freezeman-npm-ci"
+                              "npm" "--prefix" "frontend" "ci"))
 
 ;; exec gives the container a TTY with echo on, so python.el would read
 ;; its own input back as output.
 (defun freezeman--django-shell-command (stack)
   "Return the command that runs the Django shell in `dev' of STACK."
-  (freezeman--dev-exec stack "sh" "-c"
+  (freezeman--dev-exec stack "freezeman-django-shell" "sh" "-c"
                        "stty -echo && exec python backend/manage.py shell"))
 
 ;; exec gives the container a TTY with echo on, and readline echoes the
@@ -336,7 +369,8 @@ The command runs \"npm ci\" first if the packages are not installed."
                   "stty -echo && exec psql --no-readline"
                   " -P pager=off -U postgres -d \"$POSTGRES_DB\""))
          (words (list "sh" "-c" script)))
-    (podman-runner-exec stack :service "db" :command words)))
+    (podman-runner-exec stack :service "db" :command words
+                        :id "freezeman-psql")))
 
 (defun freezeman--language-server (python)
   "Return the name of the language server.  If PYTHON is non-nil, it is Python's."
@@ -344,12 +378,20 @@ The command runs \"npm ci\" first if the packages are not installed."
       "basedpyright-langserver"
     "typescript-language-server"))
 
+(defun freezeman--language-server-id (python)
+  "Return the podman-runner id of the language server.
+If PYTHON is non-nil, it is the id of the Python server."
+  (if python
+      "freezeman-basedpyright"
+    "freezeman-typescript-language-server"))
+
 ;; -T: no pseudo-TTY.  A TTY would change the bytes of the LSP stream.
 (defun freezeman--language-server-command (stack python)
   "Return the command that runs the language server in `dev' of STACK.
 If PYTHON is non-nil, it is the Python server."
-  (let ((server (freezeman--language-server python)))
-    (freezeman--dev-exec-no-pty stack server "--stdio")))
+  (let ((server (freezeman--language-server python))
+        (id (freezeman--language-server-id python)))
+    (freezeman--dev-exec-no-pty stack id server "--stdio")))
 
 (defun freezeman--eglot-contact-words (words python tsserver-path)
   "Return the Eglot contact for the command WORDS of a language server.
@@ -375,6 +417,16 @@ WORKDIR is the directory of the container where it runs."
 SUBCOMMAND is exec or run.  FLAGS are the flags of the subcommand."
   (let ((tail (cons service words)))
     (append (list subcommand) flags tail)))
+
+;; Host function: Emacs-only.
+(defun freezeman--id-safe (name)
+  "Return NAME with each character that a podman-runner id forbids as -."
+  (replace-regexp-in-string "[^A-Za-z0-9_-]" "-" name))
+
+(defun freezeman--exec-id (service)
+  "Return the podman-runner id of the exec menu command in SERVICE."
+  (let ((safe (freezeman--id-safe service)))
+    (freezeman--concat "freezeman-exec-" safe)))
 
 (defun freezeman--color-logs-args (containers)
   "Return the \"podman\" arguments that follow the colored logs of CONTAINERS."
@@ -544,7 +596,8 @@ pytest.ini finds."
          (tail (and node-id (list node-id)))
          (words (append head flags tail)))
     (podman-runner-exec stack :service "dev" :tty nil
-                        :container-workdir backend :command words)))
+                        :container-workdir backend :command words
+                        :id "freezeman-pytest")))
 
 ;;;;; Shell eval
 
@@ -965,6 +1018,7 @@ switch to it."
         ;; Before the let: a defcustom loaded inside a let of its
         ;; variable does not keep the let value reliably.
         (require 'sql)
+        (podman-runner-track command)
         ;; `sql-comint-postgres' puts -U, -h and -p before the options
         ;; and the database after them.  Empty values add nothing.
         (let ((sql-postgres-program (car words))
@@ -1004,6 +1058,7 @@ Kill the buffer of an earlier server first."
          (command (podman-runner-shell-command server)))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer freezeman--runserver-buffer)
+    (podman-runner-track server)
     (async-shell-command command freezeman--runserver-buffer)
     (let ((buffer (get-buffer freezeman--runserver-buffer)))
       (freezeman--run-log-buffer-hook buffer))))
@@ -1022,6 +1077,7 @@ run `freezeman-npm-ci'."
          (command (podman-runner-shell-command npm)))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer freezeman--npm-start-buffer)
+    (podman-runner-track npm)
     (async-shell-command command freezeman--npm-start-buffer)
     (let ((buffer (get-buffer freezeman--npm-start-buffer)))
       (freezeman--run-log-buffer-hook buffer))))
@@ -1052,6 +1108,7 @@ If SHOW is non-nil, show its buffer."
                           freezeman-manage-shell-temp-directory root)))
     (freezeman--ensure-dev root)
     (make-directory temp-directory t)
+    (podman-runner-track dev-command)
     (let* ((process
             ;; Prompt detection runs the first word of the command,
             ;; podman-compose, as a Python interpreter.  It fails and
@@ -1231,7 +1288,9 @@ Start `dev' first if it does not run."
                                                root))))
     (freezeman--ensure-dev root)
     (freezeman--check-tools root)
-    ;; Eglot starts the server itself.  Log the command that it gets.
+    ;; Eglot starts the server itself, after this function returns.
+    (podman-runner-track server-command)
+    ;; Log the command that Eglot gets.
     (let ((headline (format "(dev) %s" root))
           (command-line (podman-runner-shell-command server-command)))
       (podman-runner-log stack :kind "eglot" :headline headline
@@ -1467,6 +1526,7 @@ nothing and return the list of words."
           ;; compile starts the process.  Log the command that it gets.
           (podman-runner-log stack :kind "pytest" :headline headline
                              :body command-line)
+          (podman-runner-track command)
           (compile command-line))))))
 
 ;;;###autoload
@@ -1616,7 +1676,13 @@ the checkout."
 (defun freezeman-podman-exec (flags service command)
   "Run COMMAND in SERVICE with \"podman-compose exec\" and FLAGS."
   (interactive (freezeman-podman--read-in-service 'freezeman-podman-exec-menu))
-  (freezeman-podman--in-service "exec" flags service command))
+  (let* ((root (freezeman--root))
+         (stack (freezeman--current-menu-stack root))
+         (words (split-string-and-unquote command))
+         (id (freezeman--exec-id service))
+         (exec (podman-runner-exec stack :service service :flags flags
+                                   :command words :id id)))
+    (freezeman-podman--run exec)))
 
 (defun freezeman-podman-run (flags service command)
   "Run COMMAND in a new container of SERVICE with \"podman-compose run\".

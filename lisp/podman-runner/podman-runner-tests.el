@@ -1013,4 +1013,193 @@ BUFFER and the WORKDIR bound.  The macro cleans up."
       (let ((kill-buffer-query-functions nil))
         (kill-buffer "*pr-test-shell*")))))
 
+;;;; Tracked exec commands
+
+(ert-deftest podman-runner-tests-exec-id-words ()
+  "An id adds -e PODMAN_RUNNER_ID=ID after exec, and a stop command."
+  (let* ((stack (podman-runner-tests--stack))
+         (cmd (podman-runner-exec stack :service "dev" :tty nil
+                                  :container-workdir "/w" :flags '("-u" "x")
+                                  :command '("ls") :id "my-id_1"))
+         (plain (podman-runner-exec stack :service "dev" :command '("ls"))))
+    (should (equal (podman-runner-command-words cmd)
+                   '("podman-compose" "-f" "/srv/freezeman/c.yaml" "exec"
+                     "-e" "PODMAN_RUNNER_ID=my-id_1" "-T" "-u" "x"
+                     "--workdir" "/w" "dev" "ls")))
+    (should (equal (podman-runner-command-id cmd) "my-id_1"))
+    (should (podman-runner-command-stop cmd))
+    (should-not (podman-runner-command-id plain))
+    (should-not (podman-runner-command-stop plain))))
+
+(ert-deftest podman-runner-tests-exec-invalid-id ()
+  "An id with a character that a shell reads is an error."
+  (let ((stack (podman-runner-tests--stack)))
+    (dolist (id '("a b" "a;b" "a=b" "a$b" ""))
+      (should-error (podman-runner-exec stack :service "dev" :command '("ls")
+                                        :id id)))
+    (should-error (podman-runner-stop-command stack "dev" "a b"))))
+
+(ert-deftest podman-runner-tests-stop-command ()
+  "The stop command is an exec with no pty, no id and the script."
+  (let* ((stack (podman-runner-tests--stack))
+         (stop (podman-runner-stop-command stack "db" "my-id"))
+         (words (podman-runner-command-words stop))
+         (script (car (last words))))
+    (should (equal (seq-take words 5)
+                   '("podman-compose" "-f" "/srv/freezeman/c.yaml" "exec"
+                     "-T")))
+    (should (equal (seq-subseq words -4 -1) '("db" "sh" "-c")))
+    (should (string-match-p "grep -qsxz PODMAN_RUNNER_ID=my-id " script))
+    (should (string-match-p "kill -TERM" script))
+    (should-not (member "-e" words))
+    (should-not (podman-runner-command-id stop))
+    (should-not (podman-runner-command-stop stop))))
+
+(ert-deftest podman-runner-tests-command-ids ()
+  "The scan finds ids in the words and in quoted shell strings."
+  (let* ((stack (podman-runner-tests--stack))
+         (one (podman-runner-exec stack :service "dev" :command '("ls")
+                                  :id "id-one"))
+         (line (podman-runner-shell-command one)))
+    (should (equal (podman-runner-command-ids
+                    (podman-runner-command-words one))
+                   '("id-one")))
+    ;; `shell-quote-argument' puts a \ before the =.
+    (should (equal (podman-runner-command-ids (list "/bin/bash" "-c" line))
+                   '("id-one")))
+    (should (equal (podman-runner-command-ids
+                    '("x \"PODMAN_RUNNER_ID=win-id\" y"
+                      "PODMAN_RUNNER_ID^=caret-id"
+                      "PODMAN_RUNNER_ID=win-id"))
+                   '("win-id" "caret-id")))
+    (should-not (podman-runner-command-ids '("podman-compose" "exec" "dev")))
+    (should-not (podman-runner-command-ids nil))))
+
+(defmacro podman-runner-tests--with-tracking (&rest body)
+  "Run BODY with an empty registry, and remove the hooks afterward."
+  (declare (indent 0))
+  `(let ((podman-runner--tracked (make-hash-table :test 'equal)))
+     (unwind-protect
+         (podman-runner-tests--with-events
+           ,@body)
+       (remove-hook 'kill-buffer-hook #'podman-runner--stop-on-kill-buffer)
+       (remove-hook 'kill-emacs-hook #'podman-runner--stop-on-kill-emacs))))
+
+(defun podman-runner-tests--process-with-id (id)
+  "Return a live process whose command mentions the id ID."
+  (make-process :name "pr-test-tracked" :noquery t
+                :command (list "sh" "-c" "sleep 30"
+                               (concat "PODMAN_RUNNER_ID=" id))))
+
+(ert-deftest podman-runner-tests-track ()
+  "Tracking records the stop command and adds the hooks once."
+  (podman-runner-tests--with-tracking
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("ls")
+                                    :id "tr-1"))
+           (plain (podman-runner-exec stack :service "dev" :command '("ls"))))
+      (should (eq (podman-runner-track cmd) cmd))
+      (podman-runner-track cmd)
+      (should (eq (gethash "tr-1" podman-runner--tracked)
+                  (podman-runner-command-stop cmd)))
+      (should (= (cl-count #'podman-runner--stop-on-kill-buffer
+                           kill-buffer-hook)
+                 1))
+      (should (memq #'podman-runner--stop-on-kill-emacs kill-emacs-hook))
+      (podman-runner-track plain)
+      (should (= (hash-table-count podman-runner--tracked) 1)))))
+
+(ert-deftest podman-runner-tests-stop-on-kill-buffer ()
+  "Killing the buffer of a live tracked process runs its stop command."
+  (podman-runner-tests--with-tracking
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("ls")
+                                    :id "kb-1"))
+           (stopped nil)
+           (process (podman-runner-tests--process-with-id "kb-1"))
+           (buffer (generate-new-buffer " *pr-test-kb*")))
+      (podman-runner-track cmd)
+      (set-process-buffer process buffer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'podman-runner-run-sync)
+                     (lambda (stop) (push stop stopped))))
+            (with-current-buffer buffer
+              (podman-runner--stop-on-kill-buffer))
+            (should (equal stopped (list (podman-runner-command-stop cmd))))
+            (let ((text (podman-runner-tests--events-text "freezeman")))
+              (should (string-match-p "\\[stop\\].* kb-1" text)))
+            ;; A buffer with no process, or a dead process, stops nothing.
+            (setq stopped nil)
+            (with-temp-buffer
+              (podman-runner--stop-on-kill-buffer))
+            (delete-process process)
+            (podman-runner--stop-process process)
+            (should-not stopped))
+        (when (process-live-p process)
+          (delete-process process))
+        (kill-buffer buffer)))))
+
+(ert-deftest podman-runner-tests-stop-on-kill-emacs ()
+  "Exit runs the stop command once for each tracked id of the live processes."
+  (podman-runner-tests--with-tracking
+    (let* ((stack (podman-runner-tests--stack))
+           (tracked (podman-runner-exec stack :service "dev" :command '("ls")
+                                        :id "ke-1"))
+           (stopped nil)
+           (process-a (podman-runner-tests--process-with-id "ke-1"))
+           (process-b (podman-runner-tests--process-with-id "ke-1"))
+           ;; The id ke-2 is not tracked.
+           (process-c (podman-runner-tests--process-with-id "ke-2")))
+      (podman-runner-track tracked)
+      (unwind-protect
+          (cl-letf (((symbol-function 'podman-runner-run-sync)
+                     (lambda (stop) (push stop stopped))))
+            (podman-runner--stop-on-kill-emacs)
+            (should (equal stopped (list (podman-runner-command-stop tracked)))))
+        (dolist (process (list process-a process-b process-c))
+          (when (process-live-p process)
+            (delete-process process)))))))
+
+(ert-deftest podman-runner-tests-stop-error-is-contained ()
+  "An error of the stop command does not reach `kill-emacs' or `kill-buffer'."
+  (podman-runner-tests--with-tracking
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("ls")
+                                    :id "er-1")))
+      (podman-runner-track cmd)
+      (cl-letf (((symbol-function 'podman-runner-run-sync)
+                 (lambda (_stop) (user-error "podman is not installed"))))
+        (podman-runner--stop-id "er-1")))))
+
+(ert-deftest podman-runner-tests-stop-script-on-host ()
+  "The stop script ends the processes with the id, and no other."
+  (skip-unless (file-directory-p "/proc/self"))
+  (skip-unless (executable-find "sh"))
+  (skip-unless (executable-find "grep"))
+  (skip-unless (executable-find "sleep"))
+  (let* ((stack (podman-runner-tests--stack))
+         (stop (podman-runner-stop-command stack "dev" "host-kill-1"))
+         (script (car (last (podman-runner-command-words stop))))
+         (victim (let ((process-environment
+                        (cons "PODMAN_RUNNER_ID=host-kill-1"
+                              process-environment)))
+                   (make-process :name "pr-victim" :noquery t
+                                 :command '("sleep" "60"))))
+         (bystander (let ((process-environment
+                           (cons "PODMAN_RUNNER_ID=host-keep-2"
+                                 process-environment)))
+                      (make-process :name "pr-bystander" :noquery t
+                                    :command '("sleep" "60")))))
+    (unwind-protect
+        (progn
+          (call-process "sh" nil nil nil "-c" script)
+          (with-timeout (10 (error "The process with the id did not end"))
+            (while (process-live-p victim)
+              (accept-process-output nil 0.1)))
+          (should (eq (process-status victim) 'signal))
+          (should (process-live-p bystander)))
+      (dolist (process (list victim bystander))
+        (when (process-live-p process)
+          (delete-process process))))))
+
 ;;; podman-runner-tests.el ends here

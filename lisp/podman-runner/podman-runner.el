@@ -81,6 +81,35 @@
 ;; quoted for a shell, so you can copy them into a terminal.  The buffer
 ;; has no size limit.
 ;;
+;; Tracked exec commands
+;; ---------------------
+;;
+;; Killing the host client of "podman exec" does not signal the process
+;; in the container.  So a process that Emacs kills, or that dies with
+;; Emacs, would keep running in the container.  To stop it, give the exec
+;; an id: `(podman-runner-exec stack ... :id "my-id")'.  The id is the
+;; variable PODMAN_RUNNER_ID in the container, and each process that the
+;; command starts inherits it.  `podman-runner-stop-command' makes one
+;; more exec that sends SIGTERM to each process with this variable.
+;; Emacs runs it, with `podman-runner-run-sync', when Emacs exits
+;; (`kill-emacs-hook') and when the buffer of a live process is killed
+;; (`kill-buffer-hook'), or when a run in a buffer replaces a live
+;; process (`podman-runner-run-comint').  Emacs finds the ids in the
+;; `process-command' of the process: `podman-runner-command-ids' scans
+;; its words and shell strings.  `podman-runner-run-process' tracks the
+;; command that it starts.  For another launcher (`async-shell-command',
+;; `compile', Eglot, `run-python'), call `podman-runner-track' on the
+;; command before the launch.  The stop is logged in the events buffer.
+;;
+;; Limits:
+;; - A process that a launcher deletes without a buffer kill, for example
+;;   `compile' and `recompile', keeps running in the container.
+;; - Two commands with the same id share the stop: it stops both.  This
+;;   includes two Emacs instances and two stacks.  The last tracked stack
+;;   of an id runs its stop.
+;; - If Emacs crashes or gets SIGKILL, no hook runs.
+;; - The container needs a Linux /proc, sh, grep with -z and kill.
+;;
 ;; The standard output of a command stays in the command buffer.  The
 ;; standard error goes to both buffers, as "[stderr]" entries in the
 ;; events buffer.  This catches the errors of podman and podman-compose
@@ -144,6 +173,24 @@
   "Return the string that CONTROL makes from ARGUMENTS, as `format' does."
   (apply #'format control arguments))
 
+;; Host function: Emacs-only.
+(defun podman-runner--id-valid-p (id)
+  "Return non-nil if the string ID has only letters, digits, _ and -."
+  (and (string-match-p "\\`[A-Za-z0-9_-]+\\'" id) t))
+
+;; The word of a shell string can have a \ (POSIX) or a ^ (cmd.exe) before
+;; the =, because of the quoting of `shell-quote-argument'.
+;; Host function: Emacs-only.
+(defun podman-runner--match-ids (text)
+  "Return the ids in TEXT, each from a mention of PODMAN_RUNNER_ID=ID."
+  (let ((start 0)
+        (ids nil))
+    (while (string-match "PODMAN_RUNNER_ID[\\^]*=\\([A-Za-z0-9_-]+\\)"
+                         text start)
+      (push (match-string 1 text) ids)
+      (setq start (match-end 0)))
+    (nreverse ids)))
+
 ;;;;; Observable objects
 
 (cl-defstruct (podman-runner-observable
@@ -189,8 +236,10 @@ files, in order) and PROJECT (compose project name)."
 ARGS are the subcommand and its arguments.  WORKDIR is the host
 directory where it runs.  The events buffer of WORKDIR logs it.  The
 functions in \"Command text\" below turn a command into words or a
-string, only where Emacs or a person needs them."
-  args workdir)
+string, only where Emacs or a person needs them.  ID and STOP are nil,
+or the id of a tracked command and the command that stops its processes
+in the container (see `podman-runner-exec')."
+  args workdir id stop)
 
 (cl-defstruct (podman-runner-podman-command
                (:include podman-runner-command)
@@ -313,20 +362,76 @@ It is the first two arguments before an option.  Example: \"exec db\"."
   (let ((workdir (podman-runner-stack-workdir stack)))
     (podman-runner--make-podman-command :args args :workdir workdir)))
 
+;; lisp/podman-runner/podman-runner-tests.el tests the id of an exec, the
+;; stop command and the scan of the ids.
+(defconst podman-runner--id-variable "PODMAN_RUNNER_ID"
+  "Name of the environment variable that marks the processes of a command.")
+
+(defun podman-runner--check-id (id)
+  "Signal an `error' if the string ID has a character that is not allowed.
+The characters are letters, digits, _ and -.  So no shell must quote ID."
+  (cl-check-type id string)
+  (unless (podman-runner--id-valid-p id)
+    (error "Invalid podman-runner id: %S" id)))
+
 (cl-defun podman-runner-exec (stack &key service command (tty t)
-                                    container-workdir)
+                                    container-workdir flags id)
   "Return the command \"podman-compose exec\" of STACK.
 SERVICE is the service name.  COMMAND is the list of words that run in
 the container.  If TTY is nil, add -T, so the command has no pty.  If
-CONTAINER-WORKDIR is non-nil, it is the directory in the container."
+CONTAINER-WORKDIR is non-nil, it is the directory in the container.
+FLAGS are more words of exec, before the service.
+
+If ID is non-nil, it is a string of letters, digits, _ and -.  The
+command gets \"-e PODMAN_RUNNER_ID=ID\", so each process that it starts in
+the container has this variable.  The command also gets a stop command
+(see `podman-runner-stop-command').  `podman-runner-track' uses both."
   (cl-check-type stack podman-runner-stack)
   (cl-check-type service string)
-  (let* ((tty-args (unless tty (list "-T")))
+  (when id
+    (podman-runner--check-id id))
+  (let* ((id-args (when id
+                    (let ((setting (podman-runner--concat
+                                    podman-runner--id-variable "=" id)))
+                      (list "-e" setting))))
+         (tty-args (unless tty (list "-T")))
          (workdir-args (when container-workdir
                          (list "--workdir" container-workdir)))
-         (args (append (list "exec") tty-args workdir-args
-                       (list service) command)))
-    (apply #'podman-runner-compose stack args)))
+         (args (append (list "exec") id-args tty-args flags workdir-args
+                       (list service) command))
+         (cmd (apply #'podman-runner-compose stack args)))
+    (when id
+      (let ((stop (podman-runner-stop-command stack service id)))
+        (setf (podman-runner-command-id cmd) id)
+        (setf (podman-runner-command-stop cmd) stop)))
+    cmd))
+
+(defun podman-runner-stop-command (stack service id)
+  "Return the command that stops the processes of ID in SERVICE of STACK.
+It is an exec with no pty and no id.  Its shell sends SIGTERM to each
+process of the container whose environment has PODMAN_RUNNER_ID=ID.  The
+shell has no such variable, so it does not stop itself.  /proc must have
+the environment of the processes: Linux containers do."
+  (cl-check-type stack podman-runner-stack)
+  (cl-check-type service string)
+  (podman-runner--check-id id)
+  (let* ((setting (podman-runner--concat podman-runner--id-variable "=" id))
+         (script (podman-runner--concat
+                  "for p in /proc/[0-9]*; do grep -qsxz " setting
+                  " $p/environ && kill -TERM ${p#/proc/}; done; true"))
+         (words (list "sh" "-c" script)))
+    (podman-runner-exec stack :service service :tty nil :command words)))
+
+(defun podman-runner-command-ids (words)
+  "Return the ids that the strings WORDS mention, without duplicates.
+WORDS are the words of a process command, or the shell strings in it.  A
+mention is PODMAN_RUNNER_ID=ID."
+  (let ((ids nil))
+    (dolist (word words)
+      (dolist (id (podman-runner--match-ids word))
+        (unless (member id ids)
+          (push id ids))))
+    (nreverse ids)))
 
 ;;;;; Commands and parsers of the lookups
 
@@ -941,6 +1046,78 @@ while it runs.  Emacs waits for \"up\" to end."
         (unless (eql status 0)
           (user-error "podman-compose up failed.  See the events buffer"))))))
 
+;;;;; Tracked commands
+
+;; Killing the host client of "podman exec" does not signal the process
+;; in the container.  So a tracked command (see `podman-runner-exec') is
+;; stopped with one more exec.  lisp/podman-runner/podman-runner-tests.el
+;; tests these functions with a stub of `podman-runner-run-sync'.
+
+(defvar podman-runner--tracked (make-hash-table :test 'equal)
+  "Table from an id to the stop command of the commands with this id.")
+
+(defun podman-runner-track (cmd)
+  "Stop the container processes of CMD when Emacs exits or its buffer dies.
+Do it for each launch of CMD that `podman-runner-run-process' does not
+do, for example `async-shell-command' and Eglot.  Do nothing if CMD has no
+id.  Return CMD."
+  (cl-check-type cmd podman-runner-command)
+  (let ((id (podman-runner-command-id cmd))
+        (stop (podman-runner-command-stop cmd)))
+    (when (and id stop)
+      (puthash id stop podman-runner--tracked)
+      (add-hook 'kill-buffer-hook #'podman-runner--stop-on-kill-buffer)
+      (add-hook 'kill-emacs-hook #'podman-runner--stop-on-kill-emacs))
+    cmd))
+
+(defun podman-runner--process-ids (process)
+  "Return the tracked ids that the command of PROCESS mentions."
+  (let* ((words (process-command process))
+         (strings (and (listp words) (seq-filter #'stringp words)))
+         (ids (podman-runner-command-ids strings)))
+    (seq-filter (lambda (id) (gethash id podman-runner--tracked)) ids)))
+
+(defun podman-runner--stop-id (id)
+  "Run the stop command of the tracked ID and log it.
+Never signal an error: it must not stop `kill-emacs' or `kill-buffer'."
+  (let ((stop (gethash id podman-runner--tracked)))
+    (when stop
+      (condition-case err
+          (let* ((workdir (podman-runner-command-workdir stop))
+                 (entry (podman-runner--make-entry :kind "stop"
+                                                   :headline id)))
+            (podman-runner--log workdir entry)
+            (podman-runner-run-sync stop))
+        (error
+         (let ((text (error-message-string err)))
+           (message "podman-runner: stop of %s failed: %s" id text)))))))
+
+(defun podman-runner--stop-process (process)
+  "Stop the container processes of the tracked ids of the live PROCESS."
+  (when (process-live-p process)
+    (dolist (id (podman-runner--process-ids process))
+      (podman-runner--stop-id id))))
+
+(defun podman-runner--stop-on-kill-buffer ()
+  "Stop the container processes of the process of the current buffer.
+It is a function of `kill-buffer-hook'."
+  (let ((process (get-buffer-process (current-buffer))))
+    (when process
+      (podman-runner--stop-process process))))
+
+(defun podman-runner--stop-on-kill-emacs ()
+  "Stop the container processes of each live process of Emacs.
+It is a function of `kill-emacs-hook'.  It runs one exec for each id, and
+each exec takes about a second."
+  (let ((ids nil))
+    (dolist (process (process-list))
+      (when (process-live-p process)
+        (dolist (id (podman-runner--process-ids process))
+          (unless (member id ids)
+            (push id ids)))))
+    (dolist (id (nreverse ids))
+      (podman-runner--stop-id id))))
+
 ;;;;; Runners
 
 (cl-defun podman-runner-dry-run (cmd &key detail)
@@ -1038,6 +1215,7 @@ BUFFER.  Use `podman-runner-subscribe' on the run to know its end."
   (cl-check-type buffer (or buffer string))
   (cl-check-type output (member comint raw))
   (podman-runner--require-program cmd)
+  (podman-runner-track cmd)
   (let* ((workdir (podman-runner-command-workdir cmd))
          (output-buffer (get-buffer-create buffer))
          (run (podman-runner-run :command cmd :quiet quiet))
@@ -1087,6 +1265,8 @@ Signal a `user-error' if the user does not agree."
       (let ((question (format "%s has a running process.  Kill it? " name)))
         (unless (yes-or-no-p question)
           (user-error "The command did not start")))
+      ;; `delete-process' does not run `kill-buffer-hook'.
+      (podman-runner--stop-process old)
       (delete-process old))
     buffer))
 
