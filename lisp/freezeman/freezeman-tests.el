@@ -584,6 +584,9 @@ npm start only if npm ci works."
       (should-error (freezeman--ensure-dev "/srv/freezeman/")
                     :type 'user-error))))
 
+;; This test needs the tree-sitter grammars of Python and TypeScript.
+;; `emacs -Q' does not find them.  Setting `treesit-extra-load-path' to
+;; var/treesit fixes this.
 (ert-deftest freezeman-tests-eglot-contact ()
   "The TypeScript server gets tsserver.path, unless the option is nil."
   (let ((freezeman-project-root "/srv/freezeman")
@@ -1309,6 +1312,9 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
       (should (string-match-p "^\\[sync\\] [0-9:.]+ .* exec -T dev sh -c command.*(exit 0)$"
                               events)))))
 
+;; This test needs the tree-sitter grammar of Python.  `emacs -Q' does
+;; not find it.  Setting `treesit-extra-load-path' to var/treesit fixes
+;; this.
 (ert-deftest freezeman-tests-eglot-contact-logs ()
   "The contact that Eglot gets is an `eglot' entry."
   (let ((freezeman-project-root "/srv/freezeman"))
@@ -1366,6 +1372,9 @@ class Outer:
 "
   "Python test file with class-based and function-based tests.")
 
+;; The tests that use this macro need the tree-sitter grammar of Python.
+;; `emacs -Q' does not find it.  Setting `treesit-extra-load-path' to
+;; var/treesit fixes this.
 (defmacro freezeman-tests--with-python-tests (file &rest body)
   "Run BODY in a `python-ts-mode' buffer of the sample tests that visits FILE.
 Fail if the Python grammar is missing."
@@ -1418,6 +1427,8 @@ Fail if the Python grammar is missing."
   (should-error (freezeman--test-node-id "t.py" nil 'function)
                 :type 'freezeman-no-test-at-point))
 
+;; This test needs the tree-sitter grammar of Python.  Setting
+;; `treesit-extra-load-path' to var/treesit fixes it in `emacs -Q'.
 (ert-deftest freezeman-tests-test-scopes-at-point ()
   (freezeman-tests--with-python-tests nil
     (should (equal (freezeman-tests--scopes-at "self.assertEqual")
@@ -1470,6 +1481,8 @@ Fail if the Python grammar is missing."
   (list "exec" "-e" "PODMAN_RUNNER_ID=freezeman-pytest" "-T" "--workdir"
         backend "dev" "python" "-m" "pytest" "-x" node-id))
 
+;; This test needs the tree-sitter grammar of Python.  Setting
+;; `treesit-extra-load-path' to var/treesit fixes it in `emacs -Q'.
 (ert-deftest freezeman-tests-pytest-commands ()
   "The commands run pytest in backend/ of `dev', on a path relative to it."
   (freezeman-tests--with-pytest-dry-run
@@ -1620,6 +1633,8 @@ The read returns the first candidate."
          (words (flatten-tree spec)))
     (should (member "--create-db" words))))
 
+;; This test needs the tree-sitter grammar of Python.  Setting
+;; `treesit-extra-load-path' to var/treesit fixes it in `emacs -Q'.
 (ert-deftest freezeman-tests-pytest-outside-backend ()
   "A file outside backend/ has no tests to run."
   (freezeman-tests--with-pytest-dry-run
