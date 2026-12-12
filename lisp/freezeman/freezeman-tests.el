@@ -1324,7 +1324,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (let ((events (freezeman-podman-tests--events-text "freezeman")))
       (should (string-match-p "^\\[eglot\\] [0-9:.]+ (dev) /srv/freezeman/\n"
                               events))
-      (should (string-match-p "^podman-compose -f .* exec -T dev basedpyright-langserver --stdio$"
+      (should (string-match-p "^podman-compose -f .* exec -e PODMAN_RUNNER_ID\\\\=freezeman-basedpyright -T dev basedpyright-langserver --stdio$"
                               events)))))
 
 (ert-deftest freezeman-tests-install-tools-spawn ()
