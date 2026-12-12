@@ -8,8 +8,14 @@
 ;; my%20file.md must open "my file.md".
 ;;
 ;; Run:
-;;   emacs -Q --batch -l test/markdown-ts-link-tests.el \
+;;   emacs -Q --batch \
+;;     --eval '(setq treesit-extra-load-path (list (expand-file-name "var/treesit")))' \
+;;     -l test/markdown-ts-link-tests.el \
 ;;     -f ert-run-tests-batch-and-exit
+;;
+;; no-littering in init.el installs the tree-sitter grammars in
+;; var/treesit.  -Q does not load it, so the command gives the path.
+;; Without the path, the tests are skipped.
 
 ;;; Code:
 

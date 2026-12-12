@@ -4,7 +4,10 @@
 
 ;; Run from the root of the Emacs configuration:
 ;;
-;;   emacs -Q --batch -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-tests.el -f ert-run-tests-batch-and-exit
+;;   emacs -Q --batch --eval '(setq treesit-extra-load-path (list (expand-file-name "var/treesit")))' -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-tests.el -f ert-run-tests-batch-and-exit
+;;
+;; no-littering in init.el installs the tree-sitter grammars in
+;; var/treesit.  -Q does not load it, so the command gives the path.
 
 ;;; Code:
 
