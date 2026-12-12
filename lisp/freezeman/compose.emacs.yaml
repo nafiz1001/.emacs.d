@@ -1,6 +1,7 @@
 # Compose override for Emacs (lisp/freezeman). It adds the language servers basedpyright and
-# typescript-language-server, and eslint_d, to "dev" through a named volume, so they survive container
-# re-creation and image rebuilds without a change to the Containerfile of Freezeman.
+# typescript-language-server, eslint_d, and debugpy (for dape, in /opt/lsp/python), to "dev" through a
+# named volume, so they survive container re-creation and image rebuilds without a change to the
+# Containerfile of Freezeman.
 #
 # freezeman.el passes this file after oci/compose.prod.yaml and oci/compose.dev.yaml
 # (`freezeman-compose-extra-files'). podman-compose takes the project directory, the project
@@ -12,7 +13,8 @@
 # Install the servers with M-x freezeman-install-tools. To install them from a terminal:
 #
 #   podman-compose -f compose.prod.yaml -f compose.dev.yaml -f <emacs-dir>/lisp/freezeman/compose.emacs.yaml \
-#     exec dev npm i -g --prefix /opt/lsp basedpyright typescript-language-server eslint_d
+#     exec dev sh -c 'python -m pip install --target /opt/lsp/python debugpy &&
+#       npm i -g --prefix /opt/lsp basedpyright typescript-language-server eslint_d'
 #
 # eslint_d 15 needs Node 22 or later. With an older Node in "dev", install eslint_d@14.
 # eslint_d keeps the ESLint config in memory. After a change to the config, run

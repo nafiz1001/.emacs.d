@@ -5,12 +5,17 @@
 ;; These tests run the real commands in the `dev' container of a
 ;; Freezeman checkout.  They need podman-compose, the checkout in
 ;; FREEZEMAN_ROOT, CONTAINER_FMS_ROOT in oci/.env set to that path, and
-;; the language servers of compose.emacs.yaml (next to freezeman.el).
-;; They start runserver on 127.0.0.1:8001 in `dev'.  Run from the root
-;; of the Emacs
-;; configuration, outside any sandbox:
+;; the language servers and debugpy of compose.emacs.yaml (next to
+;; freezeman.el, M-x freezeman-install-tools).  The dape tests need the
+;; package dape: `package-activate-all' loads it from the elpa directory
+;; of this configuration.  They start runserver on 127.0.0.1:8001 in
+;; `dev', and write files in logs/emacs-tmp/ of the checkout.  Run from
+;; the root of the Emacs configuration, outside any sandbox:
 ;;
-;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
+;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch --eval '(package-activate-all)' -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
+;;
+;; To run only the dape tests, replace "-f ert-run-tests-batch-and-exit"
+;; with "--eval '(ert-run-tests-batch-and-exit \"dape\")'".
 
 ;;; Code:
 
@@ -18,9 +23,16 @@
 (require 'freezeman)
 (require 'python)
 (require 'eglot)
+(require 'dape nil t)
 
 (defvar freezeman-live-tests--root (getenv "FREEZEMAN_ROOT")
   "Root of the Freezeman checkout under test.")
+
+(defun freezeman-live-tests--dape-ready-p ()
+  "Return non-nil if the dape tests can run."
+  (and freezeman-live-tests--root
+       (executable-find "podman-compose")
+       (featurep 'dape)))
 
 (defun freezeman-live-tests--wait-for (buffer regexp seconds)
   "Wait up to SECONDS for REGEXP in BUFFER.  Return non-nil if found."
@@ -152,5 +164,166 @@ command starts."
                 (should (eglot-server-capable (nth 2 case)))))
           (when server
             (eglot-shutdown server)))))))
+
+;;;; dape
+
+;; The helpers read the internal state of dape (`dape--connections',
+;; `dape--live-connection', `dape--current-stack-frame'), because dape
+;; has no public function that returns the stopped frame.
+
+(defun freezeman-live-tests--wait-until (predicate seconds)
+  "Wait up to SECONDS until PREDICATE returns non-nil.  Return its value."
+  (with-timeout (seconds nil)
+    (let ((value (funcall predicate)))
+      (while (not value)
+        (accept-process-output nil 0.5)
+        (setq value (funcall predicate)))
+      value)))
+
+(defun freezeman-live-tests--temp-file (name text)
+  "Write TEXT to the file NAME in the temporary directory of the checkout.
+The directory is in the checkout, so `dev' sees the file at the same
+path.  Return the file name."
+  (let* ((directory (expand-file-name freezeman-manage-shell-temp-directory
+                                      freezeman-live-tests--root))
+         (file (expand-file-name name directory)))
+    (make-directory directory t)
+    (with-temp-file file
+      (insert text))
+    file))
+
+(defun freezeman-live-tests--add-breakpoint (file line)
+  "Visit FILE and add a dape breakpoint at LINE.  Return the buffer."
+  (let ((buffer (find-file-noselect file)))
+    (with-current-buffer buffer
+      (python-mode)
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (dape-breakpoint-toggle))
+    buffer))
+
+(defun freezeman-live-tests--stopped-frame ()
+  "Return the top stack frame of the stopped dape session, or nil."
+  (let ((connection (dape--live-connection 'stopped t)))
+    (and connection
+         (dape--current-stack-frame connection))))
+
+(defun freezeman-live-tests--dape-quit ()
+  "End the dape sessions, and wait until dape has no connection."
+  (when dape--connections
+    (dape-quit)
+    (freezeman-live-tests--wait-until (lambda () (null dape--connections))
+                                      30)))
+
+(defun freezeman-live-tests--dape-cleanup (buffer file)
+  "End dape, remove the breakpoints, kill BUFFER and delete FILE."
+  (freezeman-live-tests--dape-quit)
+  (dape-breakpoint-remove-all)
+  (when (buffer-live-p buffer)
+    (freezeman-live-tests--kill buffer))
+  (when (file-exists-p file)
+    (delete-file file)))
+
+(defun freezeman-live-tests--should-stop-at (file line)
+  "Check that dape stops at LINE of FILE in 120 seconds."
+  (let* ((frame (freezeman-live-tests--wait-until
+                 #'freezeman-live-tests--stopped-frame 120))
+         (source (plist-get frame :source))
+         (stopped-file (plist-get source :path))
+         (stopped-line (plist-get frame :line)))
+    (should frame)
+    (should (equal stopped-file file))
+    (should (eql stopped-line line))))
+
+(defconst freezeman-live-tests--dape-script "\
+value = 41
+value += 1
+print('freezeman dape live', value)
+"
+  "Python script with a breakpoint on line 2.")
+
+(ert-deftest freezeman-live-tests-dape-breakpoint ()
+  "debugpy runs in `dev', and dape stops at a breakpoint of a host file.
+The file name is the same in `dev' and on the host."
+  (skip-unless (freezeman-live-tests--dape-ready-p))
+  (let* ((freezeman-project-root freezeman-live-tests--root)
+         (display-buffer-alist '((".*" display-buffer-no-window)))
+         (root (freezeman--root))
+         (file (freezeman-live-tests--temp-file
+                "freezeman_dape_live.py" freezeman-live-tests--dape-script))
+         (buffer (freezeman-live-tests--add-breakpoint file 2))
+         (launch (list :program file :cwd root)))
+    (unwind-protect
+        (progn
+          (freezeman--start-dape root launch)
+          (freezeman-live-tests--should-stop-at file 2))
+      (freezeman-live-tests--dape-cleanup buffer file))))
+
+(defconst freezeman-live-tests--probe-script "\
+import urllib.error, urllib.request
+try:
+    urllib.request.urlopen('http://127.0.0.1:8001/', timeout=5)
+except urllib.error.HTTPError:
+    pass
+"
+  "Python script that exits with 0 if the server on port 8001 answers.
+An HTTP error status is an answer too.")
+
+(defun freezeman-live-tests--server-answers-p ()
+  "Return non-nil if the Django server in `dev' answers on port 8001."
+  (let* ((root (freezeman--root))
+         (stack (freezeman--current-dev-stack root))
+         (probe (freezeman--dev-exec-no-pty stack nil "python" "-c"
+                                            freezeman-live-tests--probe-script))
+         (result (podman-runner-run-sync probe)))
+    (podman-runner-result-ok-p result)))
+
+(defun freezeman-live-tests--server-silent-p ()
+  "Return non-nil if no server in `dev' answers on port 8001."
+  (not (freezeman-live-tests--server-answers-p)))
+
+(ert-deftest freezeman-live-tests-dape-runserver ()
+  "The server runs in dape on the address of uwsgi, and `dape-quit'
+stops it in `dev'."
+  (skip-unless (freezeman-live-tests--dape-ready-p))
+  (let ((freezeman-project-root freezeman-live-tests--root)
+        (display-buffer-alist '((".*" display-buffer-no-window))))
+    (unwind-protect
+        (progn
+          (freezeman-manage-runserver t)
+          (should (freezeman-live-tests--wait-until
+                   #'freezeman-live-tests--server-answers-p 120))
+          (freezeman-live-tests--dape-quit)
+          (should (freezeman-live-tests--wait-until
+                   #'freezeman-live-tests--server-silent-p 30)))
+      (freezeman-live-tests--dape-quit))))
+
+(defconst freezeman-live-tests--dape-pytest "\
+def test_freezeman_dape_live():
+    value = 41
+    value += 1
+    assert value == 42
+"
+  "pytest test with a breakpoint on line 3.")
+
+(ert-deftest freezeman-live-tests-dape-pytest ()
+  "With the switch -D, pytest runs in dape and stops at a breakpoint.
+The test needs no database."
+  (skip-unless (freezeman-live-tests--dape-ready-p))
+  (let* ((freezeman-project-root freezeman-live-tests--root)
+         (display-buffer-alist '((".*" display-buffer-no-window)))
+         (root (freezeman--root))
+         (file (freezeman-live-tests--temp-file
+                "test_freezeman_dape_live.py" freezeman-live-tests--dape-pytest))
+         (buffer (freezeman-live-tests--add-breakpoint file 3))
+         (backend (expand-file-name "backend/" root))
+         ;; pytest runs in backend/, and the file is outside it.
+         (node-id (file-relative-name file backend))
+         (flags (list freezeman--dape-flag)))
+    (unwind-protect
+        (progn
+          (freezeman--pytest-run-node-id root node-id flags)
+          (freezeman-live-tests--should-stop-at file 3))
+      (freezeman-live-tests--dape-cleanup buffer file))))
 
 ;;; freezeman-live-tests.el ends here

@@ -11,7 +11,11 @@
 ;; transient menu of the commands below, but the hook functions:
 ;;
 ;; - `freezeman-manage-runserver': Django development server
-;;   ("python manage.py runserver").
+;;   ("python manage.py runserver"), in a comint buffer.  A
+;;   `breakpoint()' in the code stops it at a (Pdb) prompt in that
+;;   buffer, and pdbtrack shows the current line in the source.  With
+;;   the switch -D of `freezeman', r runs the server in dape instead
+;;   (see "Debugging with dape" below).
 ;; - `freezeman-npm-start': "npm start" in the frontend.  It runs "npm
 ;;   ci" first if the packages are not installed, for example in a new
 ;;   volume frontend_node_modules (frontend/node_modules of `dev').
@@ -23,8 +27,8 @@
 ;;   value as Lisp data (alists and lists).  It starts the shell if it
 ;;   does not run.
 ;; - `freezeman-eglot-setup': run the language servers through Eglot.
-;; - `freezeman-install-tools': install the language servers and
-;;   eslint_d.
+;; - `freezeman-install-tools': install the language servers,
+;;   eslint_d and debugpy.
 ;; - `freezeman-flymake-eslint-setup': show ESLint diagnostics
 ;;   beside the Eglot diagnostics.  ESLint only reports.  It does not
 ;;   fix the code.
@@ -41,6 +45,30 @@
 ;;   point need the tree-sitter parser of Python (`python-ts-mode').
 ;;   --reuse-db is on by default.  -C (--create-db) recreates the test
 ;;   database, for example after a branch change with other migrations.
+;;   -D runs the test in dape instead of a compilation buffer.
+;;
+;; Debugging with dape
+;; -------------------
+;;
+;; The switch -D of `freezeman' (for r) and of `freezeman-pytest' (for
+;; each run command) starts the code in dape, the DAP client.  Set the
+;; breakpoints first, for example with `dape-breakpoint-toggle' (C-x C-a
+;; b).  At a stop, `*dape-repl*' evaluates Python expressions in the
+;; stopped frame and takes the step commands (next, step, continue).
+;; Under debugpy, a `breakpoint()' in the code stops in dape too.
+;;
+;; - The adapter is debugpy in `dev', with no port: dape talks to
+;;   "podman-compose exec -T dev python -m debugpy.adapter" through its
+;;   standard input and output.  `freezeman-install-tools' installs
+;;   debugpy in /opt/lsp/python, in the volume of compose.emacs.yaml.
+;; - The server runs with --noreload, because dape does not debug child
+;;   processes.  After a change to the code, run `dape-restart'.  It
+;;   replaces the server of r without -D, because uwsgi forwards to one
+;;   address.
+;; - pytest refuses -n (pytest-xdist) with -D, for the same reason.
+;; - `dape-quit' ends the session: debugpy stops the server or pytest.
+;;   The adapter has no buffer, so podman-runner stops its id only when
+;;   Emacs exits.
 ;;
 ;; All of them, but the menus, run in the `dev' container of
 ;; oci/compose.dev.yaml (see oci/DEVELOPMENT.md of the checkout).  They
@@ -175,6 +203,8 @@
 (defvar python-shell-prompt-detect-enabled)
 (defvar python-shell--first-prompt-received)
 (declare-function python-shell-send-string-no-output "python")
+(declare-function python-pdbtrack-setup-tracking "python")
+(declare-function dape "dape")
 (defvar sql-postgres-program)
 (defvar sql-postgres-options)
 (defvar sql-postgres-login-params)
@@ -217,9 +247,12 @@ if [ \"$major\" -lt 22 ] 2>/dev/null; then
 else
   eslint_d=eslint_d
 fi
+# debugpy for dape.  The path is `freezeman--debugpy-directory'.
+python -m pip install --upgrade --target /opt/lsp/python debugpy || exit 1
 exec npm i -g --prefix /opt/lsp basedpyright typescript-language-server \\
   \"$eslint_d\""
-  "Shell script that installs the language servers and eslint_d in `dev'.")
+  "Shell script that installs the language servers, eslint_d and debugpy.
+It runs in `dev'.")
 
 ;;;;; Host functions
 
@@ -324,12 +357,16 @@ The tools are the language servers and eslint_d."
                               "sh" "-c" freezeman--install-tools-script))
 
 ;; uwsgi in `dev' forwards each request of web-dev to this address
-;; (oci/backend/uwsgi.dev.ini of the checkout).
+;; (oci/backend/uwsgi.dev.ini of the checkout).  So the server in a
+;; terminal and the server in dape use it, and one replaces the other.
+(defconst freezeman--runserver-address "127.0.0.1:8001"
+  "Address of the Django development server in `dev'.")
+
 (defun freezeman--runserver-command (stack)
   "Return the command that runs the Django development server in `dev'."
   (freezeman--dev-exec stack "freezeman-runserver"
                        "python" "backend/manage.py" "runserver"
-                       "127.0.0.1:8001"))
+                       freezeman--runserver-address))
 
 ;; frontend/node_modules is a volume mount point, so it always exists.
 ;; npm writes node_modules/.package-lock.json at the end of an install,
@@ -673,6 +710,103 @@ Each test is (NODE-ID . KIND)."
   (if kinds
       (cl-remove-if-not (lambda (test) (memq (cdr test) kinds)) tests)
     tests))
+
+;;;;; Debugging
+
+;; lisp/freezeman/freezeman-tests.el tests the debug commands and
+;; configurations ("Debugging").
+
+;; In the volume of compose.emacs.yaml, so debugpy stays after `dev' is
+;; created again.  `freezeman--install-tools-script' installs it here.
+(defconst freezeman--debugpy-directory "/opt/lsp/python"
+  "Directory of the debugpy package in `dev'.")
+
+(defconst freezeman--dape-flag "--dape"
+  "Value of the menu switches that run the code in dape.")
+
+(define-error 'freezeman-debug-parallel
+  "pytest-xdist (-n) cannot run in the debugger")
+
+(defun freezeman--debugpy-exec (stack id words)
+  "Return the command that runs WORDS in `dev' of STACK, with debugpy.
+ID is the id of the command or nil.  Only this command gets PYTHONPATH,
+so the other Python commands of `dev' do not change."
+  (let* ((setting (freezeman--concat "PYTHONPATH="
+                                     freezeman--debugpy-directory))
+         (flags (list "-e" setting)))
+    ;; -T: no pseudo-TTY.  A TTY would change the bytes of the DAP stream.
+    (podman-runner-exec stack :service "dev" :tty nil :flags flags
+                        :command words :id id)))
+
+(defun freezeman--debugpy-adapter-command (stack)
+  "Return the command that runs the debugpy adapter in `dev' of STACK.
+The adapter talks DAP through its standard input and output."
+  (let ((words (list "python" "-m" "debugpy.adapter")))
+    (freezeman--debugpy-exec stack "freezeman-debugpy" words)))
+
+(defun freezeman--debugpy-check-command (stack)
+  "Return the command that checks for debugpy in `dev' of STACK."
+  (let ((words (list "python" "-c" "import debugpy.adapter")))
+    (freezeman--debugpy-exec stack nil words)))
+
+;; A full configuration, not the `debugpy' entry of `dape-configs': that
+;; entry always starts an adapter on the host and connects to it by TCP,
+;; even for an attach (https://github.com/svaante/dape/issues/308).  With
+;; a command and no port, dape talks to the adapter in `dev' through its
+;; standard input and output.  An attach to a running debugpy must start
+;; from the `attach' entry (host and port, no command).
+(defun freezeman--dape-config (words root launch)
+  "Return the dape configuration that debugs Python in `dev'.
+WORDS is the command of the debugpy adapter.  ROOT is the checkout.
+LAUNCH is the plist of the launch arguments of the program."
+  (append (list 'command (car words)
+                'command-args (cdr words)
+                'command-cwd root
+                :type "python"
+                :request "launch"
+                ;; "integratedTerminal" makes dape start the program on
+                ;; the host, not in `dev'.
+                :console "internalConsole"
+                :justMyCode nil
+                :showReturnValue t
+                ;; dape does not attach to the child processes of
+                ;; debugpy.
+                :subProcess nil)
+          launch))
+
+(defun freezeman--runserver-launch (root)
+  "Return the launch arguments of the Django server of the checkout ROOT."
+  (let* ((manage (freezeman--path-join root "backend" "manage.py"))
+         ;; The autoreloader runs the server in a child process.
+         (args (vector "runserver" freezeman--runserver-address
+                       "--noreload")))
+    (list :program manage :args args :cwd root :django t)))
+
+(defun freezeman--pytest-debug-flags (flags)
+  "Return (DEBUG . PYTEST-FLAGS) for the FLAGS of the pytest menu.
+DEBUG is non-nil if FLAGS has `freezeman--dape-flag'.  PYTEST-FLAGS
+are FLAGS without it."
+  (let ((debug (member freezeman--dape-flag flags))
+        (pytest-flags (remove freezeman--dape-flag flags)))
+    (cons (and debug t) pytest-flags)))
+
+(defun freezeman--parallel-flag-p (flag)
+  "Return non-nil if FLAG makes pytest-xdist run the tests in workers."
+  (or (equal flag "-n")
+      (eql (cl-search "--numprocesses" flag) 0)))
+
+(defun freezeman--pytest-launch (backend flags node-id)
+  "Return the launch arguments of pytest on NODE-ID with FLAGS.
+BACKEND is the directory of pytest.ini in the container.  If NODE-ID
+is nil, pytest runs all the tests.  Signal `freezeman-debug-parallel'
+if FLAGS run the tests in pytest-xdist workers."
+  (when (cl-some #'freezeman--parallel-flag-p flags)
+    (signal 'freezeman-debug-parallel nil))
+  (let* ((tail (and node-id (list node-id)))
+         (words (append flags tail))
+         ;; dape sends a vector as a JSON array.
+         (args (cl-coerce words 'vector)))
+    (list :module "pytest" :args args :cwd backend)))
 
 ;;;;; Shell eval
 
@@ -1128,21 +1262,52 @@ switch to it."
 (defconst freezeman--npm-start-buffer "npm start"
   "Name of the buffer of `freezeman-npm-start'.")
 
+(defun freezeman--menu-debug-p ()
+  "Return non-nil if the switch -D of the menu `freezeman' is on."
+  (let ((flags (transient-args 'freezeman)))
+    (and (member freezeman--dape-flag flags) t)))
+
 ;;;###autoload
-(defun freezeman-manage-runserver ()
+(defun freezeman-manage-runserver (&optional debug)
   "Run the Django development server of the Freezeman backend.
-Kill the buffer of an earlier server first."
-  (interactive)
+Kill the buffer of an earlier server first.  If DEBUG is nil, run the
+server in a comint buffer, where pdb of a `breakpoint()' takes the
+input.  Else run it in dape.  Interactively, DEBUG is the switch -D of
+`freezeman'.  In a dry run with DEBUG, start nothing and return the
+dape configuration."
+  (interactive
+   (let ((debug (freezeman--menu-debug-p)))
+     (list debug)))
   (let* ((root (freezeman--root))
-         (default-directory root)
-         (stack (freezeman--current-dev-stack root))
+         (default-directory root))
+    (if debug
+        (let ((launch (freezeman--runserver-launch root)))
+          ;; The server in dape listens on the address of the server in
+          ;; the buffer.
+          (freezeman--kill-buffer freezeman--runserver-buffer)
+          (freezeman--start-dape root launch))
+      (freezeman--run-server-in-terminal root))))
+
+(defun freezeman--run-server-in-terminal (root)
+  "Run the Django server of the checkout ROOT in its comint buffer.
+Kill the buffer of an earlier server first."
+  (let* ((stack (freezeman--current-dev-stack root))
          (server (freezeman--runserver-command stack))
          (command (podman-runner-shell-command server)))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer freezeman--runserver-buffer)
     (podman-runner-track server)
     (async-shell-command command freezeman--runserver-buffer)
-    (let ((buffer (get-buffer freezeman--runserver-buffer)))
+    (let* ((buffer (get-buffer freezeman--runserver-buffer))
+           (process (and buffer (get-buffer-process buffer))))
+      ;; pdb prints the file names of `dev'.  They are the host file
+      ;; names, because `dev' mounts the checkout at its host path.
+      ;; pdbtrack needs the process, and the stubs of the tests start
+      ;; none.
+      (when process
+        (require 'python)
+        (with-current-buffer buffer
+          (python-pdbtrack-setup-tracking)))
       (freezeman--run-log-buffer-hook buffer))))
 
 ;;;###autoload
@@ -1518,6 +1683,44 @@ newer run."
               (freezeman--report-eslint run output source report-fn)))
         (kill-buffer output)))))
 
+;;;;; Debugging
+
+;; lisp/freezeman/freezeman-tests.el tests these functions ("Debugging").
+
+(defun freezeman--check-debugpy (root)
+  "Signal a `user-error' if debugpy is missing in `dev' of ROOT."
+  (let* ((stack (freezeman--current-dev-stack root))
+         (check (freezeman--debugpy-check-command stack))
+         (result (podman-runner-run-sync check)))
+    (unless (podman-runner-result-ok-p result)
+      (user-error "debugpy is missing in the Freezeman dev container.  Run M-x freezeman-install-tools"))))
+
+(defun freezeman--start-dape (root launch)
+  "Debug a program of the checkout ROOT with debugpy in `dev', in dape.
+LAUNCH is the plist of the launch arguments of the program.  Start
+`dev' first if it does not run.  In a dry run, start nothing and return
+the dape configuration."
+  (let* ((stack (freezeman--current-dev-stack root))
+         (adapter (freezeman--debugpy-adapter-command stack))
+         (words (podman-runner-command-words adapter))
+         (config (freezeman--dape-config words root launch)))
+    (if freezeman-podman-dry-run
+        (progn
+          (podman-runner-dry-run adapter :detail "(dev)")
+          config)
+      (unless (require 'dape nil t)
+        (user-error "The package dape is not installed"))
+      (freezeman--ensure-dev root)
+      (freezeman--check-debugpy root)
+      ;; dape starts the adapter itself, in `dape'.
+      (podman-runner-track adapter)
+      ;; Log the command that dape gets.
+      (let ((headline (format "(dev) %s" root))
+            (command-line (podman-runner-shell-command adapter)))
+        (podman-runner-log stack :kind "dape" :headline headline
+                           :body command-line))
+      (dape config))))
+
 ;;;;; Tests
 
 ;; lisp/freezeman/freezeman-tests.el tests the scopes at point and the
@@ -1601,11 +1804,31 @@ nothing and return the list of words."
 (defun freezeman--pytest-run-node-id (root node-id flags)
   "Run pytest with FLAGS in `dev' of the checkout ROOT on NODE-ID.
 NODE-ID is relative to backend/.  If it is nil, run all the backend
-tests.  In a dry run, start nothing and return the list of words."
-  (let* ((backend (expand-file-name "backend/" root))
-         (stack (freezeman--current-dev-stack root))
+tests.  If FLAGS has the switch -D of the menu, run pytest in dape.
+Else run it in a compilation buffer.  In a dry run, start nothing and
+return the list of words, or the dape configuration."
+  (let* ((split (freezeman--pytest-debug-flags flags))
+         (debug (car split))
+         (pytest-flags (cdr split))
+         (backend (expand-file-name "backend/" root))
          ;; The checkout has the same path in `dev'.
-         (container-backend (directory-file-name backend))
+         (container-backend (directory-file-name backend)))
+    (if debug
+        (let ((launch (condition-case nil
+                          (freezeman--pytest-launch container-backend
+                                                    pytest-flags node-id)
+                        (freezeman-debug-parallel
+                         (user-error "pytest-xdist cannot run in dape.  Turn off -n")))))
+          (freezeman--start-dape root launch))
+      (freezeman--pytest-compile root container-backend node-id
+                                 pytest-flags))))
+
+(defun freezeman--pytest-compile (root container-backend node-id flags)
+  "Run pytest with FLAGS on NODE-ID in a compilation buffer.
+ROOT is the checkout.  CONTAINER-BACKEND is backend/ of ROOT in `dev'.
+In a dry run, start nothing and return the list of words."
+  (let* ((backend (file-name-as-directory container-backend))
+         (stack (freezeman--current-dev-stack root))
          (command (freezeman--pytest-command stack container-backend
                                              flags node-id)))
     (if freezeman-podman-dry-run
@@ -2076,7 +2299,9 @@ the application its development settings after it."
    ("-s" "No output capture" "-s")
    ("-r" "Reuse the test database" "--reuse-db")
    ("-C" "Recreate the test database" "--create-db")
-   ("-n" "Parallel (pytest-xdist)" "--numprocesses=auto")]
+   ("-n" "Parallel (pytest-xdist)" "--numprocesses=auto")
+   ;; The value is `freezeman--dape-flag'.  pytest never gets it.
+   ("-D" "Debug in dape" "--dape")]
   ["Run"
    ("a" "All tests" freezeman-pytest-all)
    ("f" "File of the buffer" freezeman-pytest-file)
@@ -2094,6 +2319,9 @@ the application its development settings after it."
 ;;;###autoload (autoload 'freezeman "freezeman" nil t)
 (transient-define-prefix freezeman ()
   "Menu of the Freezeman commands."
+  ;; The value is `freezeman--dape-flag'.  Only r reads it.
+  ["Switches"
+   ("-D" "Debug the server (r) in dape" "--dape")]
   [["Run in dev"
     ("r" "Django server (manage.py runserver)" freezeman-manage-runserver)
     ("n" "Frontend (npm start)" freezeman-npm-start)

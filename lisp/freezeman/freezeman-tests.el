@@ -42,6 +42,9 @@
 (defvar freezeman-tests--mount-status 0
   "Exit status of the stubbed check for the checkout in `dev'.")
 
+(defvar freezeman-tests--debugpy-status 0
+  "Exit status of the stubbed check for debugpy in `dev'.")
+
 (defmacro freezeman-tests--with-checkout (marker &rest body)
   "Run BODY in a temporary git repo with a backend settings file.
 If MARKER is non-nil, the settings file contains the Freezeman marker.
@@ -69,7 +72,8 @@ Bind `root' to the directory name of the repo."
 program.  The stubbed `call-process' prints
 `freezeman-tests--ps-output' for \"ps\", returns
 `freezeman-tests--up-status' for \"up\",
-`freezeman-tests--tools-status' for the check of the tools and
+`freezeman-tests--tools-status' for the check of the tools,
+`freezeman-tests--debugpy-status' for the check of debugpy and
 `freezeman-tests--mount-status' for the check of the checkout.
 Bind `calls' to the list of (FUNCTION . ARGS) in call order, with
 `default-directory' at the call as the last element of ARGS for
@@ -93,6 +97,8 @@ empty."
                    ((seq-find (lambda (arg) (string-prefix-p "command -v" arg))
                               args)
                     freezeman-tests--tools-status)
+                   ((member "import debugpy.adapter" args)
+                    freezeman-tests--debugpy-status)
                    ((member "test" args) freezeman-tests--mount-status)
                    (t 0))))
                ((symbol-function 'make-process)
@@ -720,7 +726,8 @@ npm start only if npm ci works."
     (should (string-match-p "failed" (nth 2 messages)))))
 
 (ert-deftest freezeman-tests-install-tools-script ()
-  "The script picks eslint_d 14 if Node is older than 22."
+  "The script installs debugpy first, and stops if pip fails.  It picks
+eslint_d 14 if Node is older than 22."
   (skip-unless (executable-find "sh"))
   (let* ((freezeman-project-root "/srv/freezeman")
          (display-buffer-alist '((".*" display-buffer-no-window)))
@@ -732,29 +739,41 @@ npm start only if npm ci works."
          (script (car tail))
          (dir (make-temp-file "freezeman-tests-install-" t))
          (shell (executable-find "sh"))
-         ;; PATH has only the fake node and npm.
+         ;; PATH has only the fake node, npm and python.
          (path-entry (concat "PATH=" dir))
-         (process-environment (cons path-entry process-environment)))
+         (process-environment (cons path-entry process-environment))
+         (pip-line (concat "-m pip install --upgrade --target "
+                           freezeman--debugpy-directory " debugpy\n")))
     (unwind-protect
-        (pcase-dolist (`(,major . ,eslint-d) '(("20" . "eslint_d@14")
-                                               ("22" . "eslint_d")))
-          ;; The fake node prints the major version.  The fake npm
-          ;; prints its arguments.
+        (pcase-dolist (`(,major ,python-status ,eslint-d)
+                       '(("20" 0 "eslint_d@14")
+                         ("22" 0 "eslint_d")
+                         ("22" 1 nil)))
+          ;; The fake node prints the major version.  The fake npm and
+          ;; python print their arguments.
           (let ((node (file-name-concat dir "node"))
-                (npm (file-name-concat dir "npm")))
+                (npm (file-name-concat dir "npm"))
+                (python (file-name-concat dir "python")))
             (with-temp-file node
               (insert "#!" shell "\necho " major "\n"))
             (with-temp-file npm
               (insert "#!" shell "\necho \"$*\"\n"))
+            (with-temp-file python
+              (insert "#!" shell "\necho \"$*\"\nexit "
+                      (number-to-string python-status) "\n"))
             (set-file-modes node #o755)
-            (set-file-modes npm #o755))
+            (set-file-modes npm #o755)
+            (set-file-modes python #o755))
           (with-temp-buffer
-            (call-process shell nil t nil "-c" script)
-            (let ((output (buffer-string))
-                  (expected (concat "i -g --prefix /opt/lsp basedpyright"
-                                    " typescript-language-server "
-                                    eslint-d "\n")))
-              (should (equal output expected)))))
+            (let* ((status (call-process shell nil t nil "-c" script))
+                   (output (buffer-string))
+                   (npm-line (and eslint-d
+                                  (concat "i -g --prefix /opt/lsp basedpyright"
+                                          " typescript-language-server "
+                                          eslint-d "\n")))
+                   (expected (concat pip-line npm-line)))
+              (should (equal output expected))
+              (should (equal (zerop status) (and eslint-d t))))))
       (delete-directory dir t)))
   (kill-buffer "*freezeman install tools*"))
 
@@ -1644,6 +1663,181 @@ The read returns the first candidate."
     (let ((file (file-name-concat root "frontend" "a.py")))
       (freezeman-tests--with-python-tests file
         (should-error (freezeman-pytest-file nil) :type 'user-error)))))
+
+;;;; Debugging
+
+(defconst freezeman-tests--debugpy-exec-head
+  '("podman-compose"
+    "-f" "/srv/freezeman/oci/compose.prod.yaml"
+    "-f" "/srv/freezeman/oci/compose.dev.yaml"
+    "exec")
+  "Words of a command in `dev' of the model stack, up to exec.")
+
+(ert-deftest freezeman-tests-model-debugpy-commands ()
+  "The adapter and the check run with debugpy on PYTHONPATH, with no pty.
+Only the adapter has an id."
+  (let* ((stack (freezeman-tests--model-stack))
+         (adapter (freezeman--debugpy-adapter-command stack))
+         (check (freezeman--debugpy-check-command stack)))
+    (should (equal (podman-runner-command-words adapter)
+                   (append freezeman-tests--debugpy-exec-head
+                           '("-e" "PODMAN_RUNNER_ID=freezeman-debugpy"
+                             "-T" "-e" "PYTHONPATH=/opt/lsp/python" "dev"
+                             "python" "-m" "debugpy.adapter"))))
+    (should (equal (podman-runner-command-id adapter) "freezeman-debugpy"))
+    (should (equal (podman-runner-command-words check)
+                   (append freezeman-tests--debugpy-exec-head
+                           '("-T" "-e" "PYTHONPATH=/opt/lsp/python" "dev"
+                             "python" "-c" "import debugpy.adapter"))))
+    (should-not (podman-runner-command-id check))))
+
+(ert-deftest freezeman-tests-model-dape-config ()
+  "The adapter is a stdio command.  The program runs in `dev'."
+  (let ((config (freezeman--dape-config '("podman-compose" "exec" "x")
+                                        "/srv/freezeman/"
+                                        '(:module "pytest"))))
+    (should (equal (plist-get config 'command) "podman-compose"))
+    (should (equal (plist-get config 'command-args) '("exec" "x")))
+    (should (equal (plist-get config 'command-cwd) "/srv/freezeman/"))
+    ;; With a port, dape would connect to the adapter over TCP.
+    (should-not (plist-member config 'port))
+    (should (equal (plist-get config :type) "python"))
+    (should (equal (plist-get config :request) "launch"))
+    (should (equal (plist-get config :console) "internalConsole"))
+    (should (eq (plist-get config :subProcess) nil))
+    (should (plist-member config :subProcess))
+    (should (equal (plist-get config :module) "pytest"))))
+
+(ert-deftest freezeman-tests-model-runserver-launch ()
+  "The server in dape has the address of uwsgi and no autoreloader."
+  (should (equal (freezeman--runserver-launch "/srv/freezeman/")
+                 '(:program "/srv/freezeman/backend/manage.py"
+                   :args ["runserver" "127.0.0.1:8001" "--noreload"]
+                   :cwd "/srv/freezeman/" :django t))))
+
+(ert-deftest freezeman-tests-model-pytest-launch ()
+  "pytest runs as a module, with the flags and the node id as a vector."
+  (should (equal (freezeman--pytest-launch "/b" '("-x") "a.py::test")
+                 '(:module "pytest" :args ["-x" "a.py::test"] :cwd "/b")))
+  (should (equal (freezeman--pytest-launch "/b" nil nil)
+                 '(:module "pytest" :args [] :cwd "/b")))
+  (dolist (flag '("--numprocesses=auto" "-n"))
+    (should-error (freezeman--pytest-launch "/b" (list flag) nil)
+                  :type 'freezeman-debug-parallel)))
+
+(ert-deftest freezeman-tests-model-pytest-debug-flags ()
+  "The switch -D is removed from the flags of pytest."
+  (should (equal (freezeman--pytest-debug-flags '("-x" "--dape" "-v"))
+                 '(t "-x" "-v")))
+  (should (equal (freezeman--pytest-debug-flags '("-x"))
+                 '(nil "-x"))))
+
+(ert-deftest freezeman-tests-debug-switches ()
+  "The switch -D of both menus has the value `freezeman--dape-flag'.
+The pytest menu does not turn it on by default."
+  (dolist (menu '(freezeman freezeman-pytest))
+    ;; The layout format changes between transient versions, as in
+    ;; `freezeman-tests-menu'.
+    (let* ((suffix (transient-get-suffix menu "-D"))
+           (spec (if (vectorp suffix) (append suffix nil) suffix))
+           (words (flatten-tree spec)))
+      (should (member freezeman--dape-flag words))))
+  (let* ((prefix (get 'freezeman-pytest 'transient--prefix))
+         (value (transient-default-value prefix)))
+    (should-not (member freezeman--dape-flag value))))
+
+(defmacro freezeman-tests--with-dape-stub (&rest body)
+  "Run BODY with a stub of `dape' and the feature dape provided.
+Bind `dape-calls' to the list of the configurations that `dape' got,
+in call order."
+  (declare (indent 0))
+  `(let ((dape-calls nil)
+         (had-dape (featurep 'dape)))
+     ;; A let binding of `features' does not reach `require'.
+     (unless had-dape
+       (provide 'dape))
+     (unwind-protect
+         (cl-letf (((symbol-function 'dape)
+                    (lambda (config)
+                      (setq dape-calls (append dape-calls (list config))))))
+           ,@body)
+       (unless had-dape
+         (setq features (delq 'dape features))))))
+
+(ert-deftest freezeman-tests-runserver-debug ()
+  "With DEBUG, the server runs in dape, not in a terminal, and replaces
+the server of the buffer."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (freezeman-podman-dry-run nil)
+        (old-buffer (get-buffer-create freezeman--runserver-buffer)))
+    (unwind-protect
+        (freezeman-tests--with-dape-stub
+          (let* ((ids nil)
+                 (calls (freezeman-tests--with-stubs
+                         (setq ids (freezeman-tests--tracked-ids
+                                    (lambda ()
+                                      (freezeman-manage-runserver t))))))
+                 (config (car dape-calls)))
+            (should-not (buffer-live-p old-buffer))
+            (should (equal ids '("freezeman-debugpy")))
+            (should-not (freezeman-tests--calls-of 'async-shell-command calls))
+            (should (= (length dape-calls) 1))
+            (should (equal (plist-get config 'command) "podman-compose"))
+            (should (member "debugpy.adapter"
+                            (plist-get config 'command-args)))
+            (should (equal (plist-get config :program)
+                           "/srv/freezeman/backend/manage.py"))))
+      (freezeman--kill-buffer freezeman--runserver-buffer))))
+
+(ert-deftest freezeman-tests-runserver-debug-no-debugpy ()
+  "If debugpy is missing in `dev', dape does not start."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (freezeman-podman-dry-run nil)
+        (freezeman-tests--debugpy-status 1))
+    (freezeman-tests--with-dape-stub
+      (let* ((err (should-error (freezeman-tests--with-stubs
+                                 (freezeman-manage-runserver t))
+                                :type 'user-error))
+             (text (cadr err)))
+        (should (string-match-p "debugpy is missing" text)))
+      (should-not dape-calls))))
+
+(ert-deftest freezeman-tests-runserver-pdbtrack ()
+  "Without DEBUG, the server runs in its buffer with pdbtrack, not in dape."
+  (let ((freezeman-project-root "/srv/freezeman"))
+    (unwind-protect
+        (freezeman-tests--with-dape-stub
+          (let ((tracking nil))
+            (freezeman-tests--with-stubs
+             (cl-letf (((symbol-function 'async-shell-command)
+                        (lambda (_command buffer-name)
+                          (let ((buffer (get-buffer-create buffer-name)))
+                            (make-pipe-process :name "freezeman-tests-process"
+                                               :buffer buffer
+                                               :noquery t)))))
+               (freezeman-manage-runserver)
+               (with-current-buffer freezeman--runserver-buffer
+                 (setq tracking
+                       (memq #'python-pdbtrack-comint-output-filter-function
+                             comint-output-filter-functions)))))
+            (should tracking)
+            (should-not dape-calls)))
+      (freezeman--kill-buffer freezeman--runserver-buffer))))
+
+(ert-deftest freezeman-tests-pytest-debug ()
+  "With -D, pytest runs in dape on the same tests, without -D in its flags."
+  (freezeman-tests--with-pytest-dry-run
+    (with-temp-buffer
+      (let ((config (freezeman-pytest-all '("-x" "--dape"))))
+        (should (equal (plist-get config :module) "pytest"))
+        (should (equal (plist-get config :args) ["-x"]))
+        (should (equal (plist-get config :cwd) backend))
+        (should (member "debugpy.adapter" (plist-get config 'command-args))))
+      (should-error (freezeman-pytest-all '("--dape" "--numprocesses=auto"))
+                    :type 'user-error)
+      ;; Without -D, the run is the compilation command.
+      (let ((words (freezeman-pytest-all '("-x"))))
+        (should (equal (car words) "podman-compose"))))))
 
 ;;;; Shell eval
 
