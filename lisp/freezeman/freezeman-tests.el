@@ -1046,6 +1046,10 @@ their command."
                    (freezeman-pytest "f" freezeman-pytest-file)
                    (freezeman-pytest "c" freezeman-pytest-class)
                    (freezeman-pytest "m" freezeman-pytest-function)
+                   (freezeman-pytest "s f" freezeman-pytest-select-file)
+                   (freezeman-pytest "s c" freezeman-pytest-select-class)
+                   (freezeman-pytest "s m" freezeman-pytest-select-function)
+                   (freezeman-pytest "s a" freezeman-pytest-select)
                    (freezeman "E" freezeman-podman-events-buffer)
                    (freezeman-podman "t" freezeman-podman-dev-shell)
                    (freezeman-podman "D" freezeman-podman-db-psql)))
@@ -1499,6 +1503,110 @@ Fail if the Python grammar is missing."
                        (list "exec" "-e" "PODMAN_RUNNER_ID=freezeman-pytest"
                              "-T" "--workdir" backend "dev"
                              "python" "-m" "pytest" "-x")))))))
+
+(defconst freezeman-tests--collect-output "\
+fms_core/tests/test_sample.py::SampleTestCase::test_one
+fms_core/tests/test_sample.py::SampleTestCase::test_two
+fms_core/tests/test_sample.py::test_values[a::b]
+fms_core/tests/test_sample.py::test_values[c]
+fms_core/tests/test_other.py::test_alone
+
+=============================== warnings summary ===============================
+fms_core/tests/test_other.py::test_alone
+  DeprecationWarning: old
+
+5 tests collected in 0.10s
+"
+  "Output of \"pytest --collect-only -q\" in backend/.")
+
+(defconst freezeman-tests--collected-tests
+  '(("fms_core/tests/test_sample.py" . file)
+    ("fms_core/tests/test_sample.py::SampleTestCase" . class)
+    ("fms_core/tests/test_sample.py::SampleTestCase::test_one" . function)
+    ("fms_core/tests/test_sample.py::SampleTestCase::test_two" . function)
+    ("fms_core/tests/test_sample.py::test_values" . function)
+    ("fms_core/tests/test_sample.py::test_values[a::b]" . parameter)
+    ("fms_core/tests/test_sample.py::test_values[c]" . parameter)
+    ("fms_core/tests/test_other.py" . file)
+    ("fms_core/tests/test_other.py::test_alone" . function))
+  "The tests of `freezeman-tests--collect-output'.")
+
+(ert-deftest freezeman-tests-collected-tests ()
+  "Each node id gives its file, classes, function and parameters, once."
+  (should (equal (freezeman--collected-tests freezeman-tests--collect-output)
+                 freezeman-tests--collected-tests))
+  (should (equal (freezeman--collected-tests "\n0 tests collected\n") nil))
+  (should (equal (freezeman--tests-of-kinds freezeman-tests--collected-tests
+                                            '(class))
+                 '(("fms_core/tests/test_sample.py::SampleTestCase" . class)))))
+
+(defmacro freezeman-tests--with-collect-stub (output status &rest body)
+  "Run BODY with stubs of the collection and of `completing-read'.
+The collection prints OUTPUT and exits with STATUS.  Bind
+`collect-commands' to the list of the words of the collections and
+`candidates' to the list of (NODE-ID . ANNOTATION) of the last read.
+The read returns the first candidate."
+  (declare (indent 2))
+  `(let ((collect-commands nil)
+         (candidates nil))
+     (cl-letf (((symbol-function 'podman-runner-run-sync)
+                (lambda (command)
+                  (let ((words (podman-runner-command-words command)))
+                    (push words collect-commands))
+                  (podman-runner--make-result :status ,status
+                                              :output ,output
+                                              :stderr "")))
+               ((symbol-function 'completing-read)
+                (lambda (_prompt table &rest _)
+                  (let* ((metadata (funcall table "" nil 'metadata))
+                         (annotate (alist-get 'annotation-function
+                                              (cdr metadata)))
+                         (ids (all-completions "" table)))
+                    (setq candidates
+                          (mapcar (lambda (id) (cons id (funcall annotate id)))
+                                  ids))
+                    (car ids)))))
+       ,@body)))
+
+(ert-deftest freezeman-tests-pytest-select ()
+  "Each search reads the collected tests of its kinds and runs the chosen one."
+  (freezeman-tests--with-pytest-dry-run
+    (freezeman-tests--with-collect-stub freezeman-tests--collect-output 0
+      (with-temp-buffer
+        (pcase-dolist (`(,command ,kinds)
+                       '((freezeman-pytest-select-file (file))
+                         (freezeman-pytest-select-class (class))
+                         (freezeman-pytest-select-function
+                          (function parameter))
+                         (freezeman-pytest-select nil)))
+          (let* ((words (funcall command '("-x")))
+                 (expected (freezeman--tests-of-kinds
+                            freezeman-tests--collected-tests kinds))
+                 (expected-candidates
+                  (mapcar (lambda (test)
+                            (cons (car test) (format "  %s" (cdr test))))
+                          expected)))
+            (should (equal candidates expected-candidates))
+            (should (equal (last words 12)
+                           (freezeman-tests--pytest-tail
+                            backend (caar expected))))))
+        (let ((collect (car collect-commands)))
+          (should (equal (last collect 9)
+                         (list "-T" "--workdir" backend "dev" "python" "-m"
+                               "pytest" "--collect-only" "-q")))
+          (should-not (member "-x" collect)))))))
+
+(ert-deftest freezeman-tests-pytest-select-error ()
+  "A failed collection, or no test of the kind, is a user error."
+  (freezeman-tests--with-pytest-dry-run
+    (freezeman-tests--with-collect-stub "" 2
+      (should-error (freezeman-pytest-select '("-x")) :type 'user-error))
+    (freezeman-tests--with-collect-stub
+        "fms_core/tests/test_other.py::test_alone\n" 0
+      (should-error (freezeman-pytest-select-class '("-x"))
+                    :type 'user-error))
+    (freezeman-tests--with-collect-stub "\n0 tests collected\n" 5
+      (should-error (freezeman-pytest-select '("-x")) :type 'user-error))))
 
 (ert-deftest freezeman-tests-pytest-db-flags ()
   "The menu reuses the test database by default, and -C recreates it."

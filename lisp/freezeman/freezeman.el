@@ -34,8 +34,10 @@
 ;; - `freezeman-pytest': a transient menu that runs the backend tests
 ;;   with pytest, in a compilation buffer "*freezeman pytest*".  It runs
 ;;   all the backend tests, the file of the buffer, the test class at
-;;   point or the test method or function at point.  t in `freezeman'
-;;   opens it.  The commands at
+;;   point or the test method or function at point.  s f, s c, s m and
+;;   s a run "pytest --collect-only" in `dev', then read a collected
+;;   file, class, method or function, or any of them, with completion.
+;;   t in `freezeman' opens it.  The commands at
 ;;   point need the tree-sitter parser of Python (`python-ts-mode').
 ;;   --reuse-db is on by default.  -C (--create-db) recreates the test
 ;;   database, for example after a branch change with other migrations.
@@ -599,6 +601,79 @@ pytest.ini finds."
                         :container-workdir backend :command words
                         :id "freezeman-pytest")))
 
+;; lisp/freezeman/freezeman-tests.el tests the collection and the search
+;; of the tests ("pytest").
+
+;; The collection has no id: it is a short lookup, like the check of the
+;; mount.
+(defun freezeman--pytest-collect-command (stack backend)
+  "Return the command that lists the tests of BACKEND in `dev' of STACK.
+BACKEND is the directory of pytest.ini in the container.  pytest prints
+the node id of each test on its own line."
+  (let ((words (list "python" "-m" "pytest" "--collect-only" "-q")))
+    (podman-runner-exec stack :service "dev" :tty nil
+                        :container-workdir backend :command words)))
+
+(defun freezeman--pytest-collect-ok-p (status)
+  "Return non-nil if STATUS is the exit status of a good collection.
+pytest exits with 5 if it finds no test."
+  (or (eql status 0) (eql status 5)))
+
+;; Host function: Emacs-only.
+(defun freezeman--split (string separator)
+  "Return the parts of STRING between the occurrences of SEPARATOR."
+  (let ((regexp (regexp-quote separator)))
+    (split-string string regexp)))
+
+(defun freezeman--node-id-tests (node-id)
+  "Return the tests that the collected NODE-ID contains, outermost first.
+Each test is (NODE-ID . KIND).  KIND is `file', `class', `function' or
+`parameter'.  A parametrized NODE-ID gives its function too."
+  ;; A parameter id can contain \"::\", so split only the part before it.
+  (let* ((bracket (cl-position ?\[ node-id))
+         (base (if bracket (cl-subseq node-id 0 bracket) node-id))
+         (parts (freezeman--split base "::"))
+         (count (length parts))
+         (tests (cl-loop for index from 1 to count
+                         for prefix = (cl-subseq parts 0 index)
+                         for id = (freezeman--join prefix "::")
+                         for kind = (cond ((= index 1) 'file)
+                                          ((= index count) 'function)
+                                          (t 'class))
+                         collect (cons id kind)))
+         (parameter (and bracket (list (cons node-id 'parameter)))))
+    (append tests parameter)))
+
+(defun freezeman--collected-tests (output)
+  "Return the tests in OUTPUT, the output of \"pytest --collect-only -q\".
+Each test is (NODE-ID . KIND), as `freezeman--node-id-tests' gives
+them, with no duplicate, in the order of the collection."
+  (let* ((lines (freezeman--lines output))
+         ;; An empty line ends the node ids.  The count and the warnings
+         ;; come after it, and a warning can contain \"::\".
+         (start (cl-loop for tail on lines
+                         when (cl-search "::" (car tail))
+                         return tail))
+         (node-ids (cl-loop for line in start
+                            until (string= line "")
+                            collect line))
+         (seen (make-hash-table :test #'equal))
+         (tests nil))
+    (dolist (node-id node-ids)
+      (dolist (test (freezeman--node-id-tests node-id))
+        (let ((id (car test)))
+          (unless (gethash id seen)
+            (setf (gethash id seen) t)
+            (push test tests)))))
+    (nreverse tests)))
+
+(defun freezeman--tests-of-kinds (tests kinds)
+  "Return the TESTS whose kind is in KINDS, or all TESTS if KINDS is nil.
+Each test is (NODE-ID . KIND)."
+  (if kinds
+      (cl-remove-if-not (lambda (test) (memq (cdr test) kinds)) tests)
+    tests))
+
 ;;;;; Shell eval
 
 (define-error 'freezeman-manage-shell-eval-error "Error in the Django shell")
@@ -782,6 +857,13 @@ Stay on LINE if COLUMN is after its end."
 (defun freezeman--pytest-buffer-name (_mode)
   "Return the name of the buffer of the pytest runs, for `compile'."
   "*freezeman pytest*")
+
+(defun freezeman--collected-test-annotation (tests candidate)
+  "Return the completion annotation of CANDIDATE, a node id in TESTS.
+Each test is (NODE-ID . KIND).  The annotation is the kind."
+  (let* ((test (assoc candidate tests))
+         (kind (cdr test)))
+    (format "  %s" kind)))
 
 (defun freezeman--show-shell-eval-result (value convert)
   "Show VALUE, a result of `freezeman-manage-shell-eval', in a buffer.
@@ -1512,28 +1594,82 @@ nothing and return the list of words."
                 (and buffer-file-name
                      (file-in-directory-p buffer-file-name backend)))
       (user-error "This buffer does not visit a file in %s" backend))
-    (let* ((node-id (unless (eq level 'all)
-                      (freezeman--pytest-node-id level backend)))
-           (stack (freezeman--current-dev-stack root))
-           ;; The checkout has the same path in `dev'.
-           (container-backend (directory-file-name backend))
-           (command (freezeman--pytest-command stack container-backend
-                                               flags node-id)))
-      (if freezeman-podman-dry-run
-          (podman-runner-dry-run command :detail "(dev)")
-        (freezeman--ensure-dev root)
-        (let ((headline (format "(dev) %s" (or node-id "all tests")))
-              (command-line (podman-runner-shell-command command))
-              ;; pytest prints the file names relative to backend/.  So
-              ;; compilation-mode finds them from there.
-              (default-directory backend)
-              (compilation-buffer-name-function
-               #'freezeman--pytest-buffer-name))
-          ;; compile starts the process.  Log the command that it gets.
-          (podman-runner-log stack :kind "pytest" :headline headline
-                             :body command-line)
-          (podman-runner-track command)
-          (compile command-line))))))
+    (let ((node-id (unless (eq level 'all)
+                     (freezeman--pytest-node-id level backend))))
+      (freezeman--pytest-run-node-id root node-id flags))))
+
+(defun freezeman--pytest-run-node-id (root node-id flags)
+  "Run pytest with FLAGS in `dev' of the checkout ROOT on NODE-ID.
+NODE-ID is relative to backend/.  If it is nil, run all the backend
+tests.  In a dry run, start nothing and return the list of words."
+  (let* ((backend (expand-file-name "backend/" root))
+         (stack (freezeman--current-dev-stack root))
+         ;; The checkout has the same path in `dev'.
+         (container-backend (directory-file-name backend))
+         (command (freezeman--pytest-command stack container-backend
+                                             flags node-id)))
+    (if freezeman-podman-dry-run
+        (podman-runner-dry-run command :detail "(dev)")
+      (freezeman--ensure-dev root)
+      (let ((headline (format "(dev) %s" (or node-id "all tests")))
+            (command-line (podman-runner-shell-command command))
+            ;; pytest prints the file names relative to backend/.  So
+            ;; compilation-mode finds them from there.
+            (default-directory backend)
+            (compilation-buffer-name-function
+             #'freezeman--pytest-buffer-name))
+        ;; compile starts the process.  Log the command that it gets.
+        (podman-runner-log stack :kind "pytest" :headline headline
+                           :body command-line)
+        (podman-runner-track command)
+        (compile command-line)))))
+
+(defun freezeman--collect-tests (root)
+  "Return the tests that pytest collects in `dev' of the checkout ROOT.
+Each test is (NODE-ID . KIND), as `freezeman--collected-tests' gives
+them.  A dry run collects too, because the choice of a test needs the
+list.  Signal a `user-error' if the collection fails."
+  (let* ((backend (expand-file-name "backend/" root))
+         (stack (freezeman--current-dev-stack root))
+         (container-backend (directory-file-name backend))
+         (command (freezeman--pytest-collect-command stack
+                                                     container-backend)))
+    (unless freezeman-podman-dry-run
+      (freezeman--ensure-dev root))
+    (message "Collecting the Freezeman tests...")
+    (let* ((result (podman-runner-run-sync command))
+           (status (podman-runner-result-status result)))
+      (unless (freezeman--pytest-collect-ok-p status)
+        (user-error "pytest could not collect the tests.  See the events buffer (E in the podman menu)"))
+      (let ((output (podman-runner-result-output result)))
+        (freezeman--collected-tests output)))))
+
+(defun freezeman--read-collected-test (tests)
+  "Read a node id of TESTS in the minibuffer, and return it.
+Each test is (NODE-ID . KIND).  Keep the order of TESTS."
+  (let* ((annotate (apply-partially #'freezeman--collected-test-annotation
+                                    tests))
+         (metadata `(metadata (category . freezeman-pytest-node-id)
+                              (display-sort-function . identity)
+                              (cycle-sort-function . identity)
+                              (annotation-function . ,annotate)))
+         (table (lambda (string predicate action)
+                  (if (eq action 'metadata)
+                      metadata
+                    (complete-with-action action tests string predicate)))))
+    (completing-read "Test: " table nil t)))
+
+(defun freezeman--pytest-select (kinds flags)
+  "Read a collected test of KINDS and run pytest with FLAGS on it in `dev'.
+KINDS is a list of the kinds of `freezeman--node-id-tests', or nil for
+all of them.  In a dry run, start nothing and return the list of words."
+  (let* ((root (freezeman--root))
+         (collected (freezeman--collect-tests root))
+         (tests (freezeman--tests-of-kinds collected kinds)))
+    (unless tests
+      (user-error "pytest collected no test of this kind"))
+    (let ((node-id (freezeman--read-collected-test tests)))
+      (freezeman--pytest-run-node-id root node-id flags))))
 
 ;;;###autoload
 (defun freezeman-pytest-file (flags)
@@ -1567,6 +1703,42 @@ nothing and return the list of words."
    (let ((flags (transient-args 'freezeman-pytest)))
      (list flags)))
   (freezeman--pytest-run 'all flags))
+
+;;;###autoload
+(defun freezeman-pytest-select-file (flags)
+  "Run pytest with FLAGS in `dev' on a test file that pytest collects."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-select '(file) flags))
+
+;;;###autoload
+(defun freezeman-pytest-select-class (flags)
+  "Run pytest with FLAGS in `dev' on a test class that pytest collects."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-select '(class) flags))
+
+;;;###autoload
+(defun freezeman-pytest-select-function (flags)
+  "Run pytest with FLAGS in `dev' on a test method or function.
+The choices are the methods, functions and parametrized tests that
+pytest collects."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-select '(function parameter) flags))
+
+;;;###autoload
+(defun freezeman-pytest-select (flags)
+  "Run pytest with FLAGS in `dev' on a test that pytest collects.
+The choices are the files, classes, methods, functions and parametrized
+tests."
+  (interactive
+   (let ((flags (transient-args 'freezeman-pytest)))
+     (list flags)))
+  (freezeman--pytest-select nil flags))
 
 ;;;;; Compose commands
 
@@ -1909,7 +2081,12 @@ the application its development settings after it."
    ("a" "All tests" freezeman-pytest-all)
    ("f" "File of the buffer" freezeman-pytest-file)
    ("c" "Class at point" freezeman-pytest-class)
-   ("m" "Method or function at point" freezeman-pytest-function)])
+   ("m" "Method or function at point" freezeman-pytest-function)]
+  ["Search collected tests"
+   ("s f" "File..." freezeman-pytest-select-file)
+   ("s c" "Class..." freezeman-pytest-select-class)
+   ("s m" "Method or function..." freezeman-pytest-select-function)
+   ("s a" "Any..." freezeman-pytest-select)])
 
 ;; lisp/freezeman/freezeman-tests.el tests this menu.
 ;; Events buffer is also here, because the buffer logs the commands of
