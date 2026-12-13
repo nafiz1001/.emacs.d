@@ -132,6 +132,7 @@
 (require 'cl-lib)
 (require 'comint)
 (require 'shell)
+(require 'compile)
 
 ;;;; Model
 
@@ -177,6 +178,12 @@
 (defun podman-runner--format (control &rest arguments)
   "Return the string that CONTROL makes from ARGUMENTS, as `format' does."
   (apply #'format control arguments))
+
+;; Host function: Emacs-only.
+;; lisp/podman-runner/podman-runner-tests.el tests that it matches `prin1'.
+(defun podman-runner--buffer-repr (name)
+  "Return the printed form of the buffer named NAME, as `prin1' gives it."
+  (podman-runner--format "#<buffer %s>" name))
 
 ;; Host function: Emacs-only.
 (defun podman-runner--id-valid-p (id)
@@ -580,15 +587,15 @@ follows."
 
 (defun podman-runner--start-entry (cmd output-name detail &optional kind)
   "Return the entry for the start of CMD with its output in OUTPUT-NAME.
-DETAIL is the text before the directory in the headline, for example the
+The body names the buffer OUTPUT-NAME in its printed form.  DETAIL is the text before the directory in the headline, for example the
 name of the stack.  KIND is the kind of the entry, a tag of the caller,
 or nil for \"start\"."
   (let* ((workdir (podman-runner-command-workdir cmd))
          (line (podman-runner-command-line cmd))
          (untrimmed (podman-runner--format "%s %s" (or detail "") workdir))
          (headline (podman-runner--trim untrimmed))
-         (body (podman-runner--format "%s\nOutput in %s\n" line
-                                      output-name))
+         (output (podman-runner--buffer-repr output-name))
+         (body (podman-runner--format "%s\nOutput in %s\n" line output))
          (entry-kind (or kind "start")))
     (podman-runner--make-entry :kind entry-kind :headline headline
                                :body body)))
@@ -1354,8 +1361,13 @@ Track CMD (see `podman-runner-track')."
   ;; this directory.
   (let* ((default-directory (or directory
                                 (podman-runner-command-workdir cmd)))
-         ;; `compile' names its buffer only when it starts.
-         (line (podman-runner--launch-shell-string cmd "the compilation"
+         ;; `compile' names its buffer only when it starts.  It calls
+         ;; `compilation-start' in this buffer with these arguments, so
+         ;; the name is the same.  lisp/podman-runner/podman-runner-tests.el
+         ;; tests the name in the start entry.
+         (output-name (compilation-buffer-name "compilation"
+                                               'compilation-mode nil))
+         (line (podman-runner--launch-shell-string cmd output-name
                                                    kind detail)))
     (compile line)))
 

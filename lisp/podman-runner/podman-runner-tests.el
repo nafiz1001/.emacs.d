@@ -346,7 +346,7 @@ Use it in `podman-runner-tests--with-sh'."
     (should (equal (podman-runner-entry-headline start)
                    "(dev) /srv/freezeman/"))
     (should (equal (podman-runner-entry-body start)
-                   "podman images\nOutput in *out*\n"))
+                   "podman images\nOutput in #<buffer *out*>\n"))
     (should (equal (podman-runner-entry-headline bare) "/srv/freezeman/"))
     (should (equal (podman-runner-entry-kind tagged) "pytest"))
     (should (equal (podman-runner-entry-kind dry) "dry run"))
@@ -359,6 +359,15 @@ Use it in `podman-runner-tests--with-sh'."
     (should (equal (podman-runner-entry-kind live-end) "sync"))
     (should (equal (podman-runner-entry-headline live-end)
                    "podman images (exit 1)"))))
+
+;; The host function must give the same text as `prin1' of a live buffer.
+(ert-deftest podman-runner-tests-buffer-repr ()
+  (let ((buffer (generate-new-buffer "*podman-runner repr*")))
+    (unwind-protect
+        (let* ((name (buffer-name buffer))
+               (repr (podman-runner--buffer-repr name)))
+          (should (equal repr (prin1-to-string buffer))))
+      (kill-buffer buffer))))
 
 ;;;; Model: runs
 
@@ -1226,7 +1235,7 @@ registry."
                                  line "*pr-out*"))))
       (should (string-match-p
                "^\\[npm start\\] [0-9:.]+ (dev) /srv/freezeman/$" text))
-      (should (string-search (concat line "\nOutput in *pr-out*\n") text))
+      (should (string-search (concat line "\nOutput in #<buffer *pr-out*>\n") text))
       (should (eq (gethash "as-1" podman-runner--tracked)
                   (podman-runner-command-stop cmd))))))
 
@@ -1259,6 +1268,24 @@ registry."
       (should (string-match-p
                "^\\[pytest\\] [0-9:.]+ (dev) t /srv/freezeman/$" text))
       (should (gethash "co-1" podman-runner--tracked)))))
+
+(defun podman-runner-tests--compilation-name (_name-of-mode)
+  "Return the name of the stub compilation buffer."
+  "*pr-compilation*")
+
+(ert-deftest podman-runner-tests-compile-output-name ()
+  "The start entry names the buffer that `compile' will use."
+  (podman-runner-tests--with-launchers
+    (let* ((compilation-buffer-name-function
+            #'podman-runner-tests--compilation-name)
+           (stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("pytest")
+                                    :id "co-2"))
+           (line (podman-runner-command-line cmd))
+           (_returned (podman-runner-compile cmd :directory "/b/"))
+           (text (podman-runner-tests--events-text "freezeman"))
+           (expected (concat line "\nOutput in #<buffer *pr-compilation*>\n")))
+      (should (string-search expected text)))))
 
 (ert-deftest podman-runner-tests-launchers-need-program ()
   "A missing program signals `user-error' and starts no launcher."

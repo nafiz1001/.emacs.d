@@ -1361,7 +1361,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
     (let ((events (freezeman-podman-tests--events-text "freezeman")))
       (should (string-match-p "^\\[start\\] [0-9:.]+ (dev) /srv/freezeman/\n"
                               events))
-      (should (string-match-p "Output in \\*freezeman install tools\\*" events))))
+      (should (string-match-p "Output in #<buffer \\*freezeman install tools\\*>" events))))
   (kill-buffer "*freezeman install tools*"))
 
 ;;;; pytest
