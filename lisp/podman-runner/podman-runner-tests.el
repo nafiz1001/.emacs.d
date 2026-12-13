@@ -331,7 +331,10 @@ Use it in `podman-runner-tests--with-sh'."
     (should (equal (podman-runner-entry-body (nth 1 entries)) "bad\n"))
     (should (= (length plain) 1))
     (should (equal (podman-runner-entry-headline (car plain))
-                   "podman ps (exit 3)"))))
+                   "podman ps (exit 3)"))
+    (should (eq (podman-runner-entry-category (nth 0 entries)) :success))
+    (should (eq (podman-runner-entry-category (nth 1 entries)) :failure))
+    (should (eq (podman-runner-entry-category (car plain)) :failure))))
 
 (ert-deftest podman-runner-tests-start-and-dry-run-entries ()
   (let* ((stack (podman-runner-tests--stack))
@@ -358,7 +361,16 @@ Use it in `podman-runner-tests--with-sh'."
     (should-not (podman-runner-entry-body live-start))
     (should (equal (podman-runner-entry-kind live-end) "sync"))
     (should (equal (podman-runner-entry-headline live-end)
-                   "podman images (exit 1)"))))
+                   "podman images (exit 1)"))
+    (should (equal (podman-runner-entry-output-name start) "*out*"))
+    (should-not (podman-runner-entry-output-name dry))
+    (should (eq (podman-runner-entry-category start) :start))
+    (should (eq (podman-runner-entry-category tagged) :start))
+    (should (eq (podman-runner-entry-category dry) :note))
+    (should (eq (podman-runner-entry-category live-start) :start))
+    (should (eq (podman-runner-entry-category live-end) :failure))
+    (let ((live-success (podman-runner--live-end-entry command 0)))
+      (should (eq (podman-runner-entry-category live-success) :success)))))
 
 ;; The host function must give the same text as `prin1' of a live buffer.
 (ert-deftest podman-runner-tests-buffer-repr ()
@@ -413,7 +425,26 @@ If QUIET is non-nil, the run is quiet."
     (let ((entry (nth 1 (nth 0 (podman-runner-tests--recorded-events)))))
       (should (equal (podman-runner-entry-kind entry) "stderr"))
       (should (equal (podman-runner-entry-headline entry) "podman images"))
-      (should (equal (podman-runner-entry-body entry) "a\n")))))
+      (should (equal (podman-runner-entry-body entry) "a\n"))
+      (should (eq (podman-runner-entry-category entry) :failure)))))
+
+(defun podman-runner-tests--entry-categories ()
+  "Return the categories of the saved `:entry' events, oldest first."
+  (let ((categories nil))
+    (dolist (event (podman-runner-tests--recorded-events))
+      (when (eq (car event) :entry)
+        (push (podman-runner-entry-category (nth 1 event)) categories)))
+    (nreverse categories)))
+
+(ert-deftest podman-runner-tests-run-ended-category ()
+  "Exit 0 is a success.  Another exit status or a signal is a failure."
+  (pcase-dolist (`(,signaled ,code ,category) '((nil 0 :success)
+                                                (nil 2 :failure)
+                                                (t 15 :failure)))
+    (let ((run (podman-runner-tests--run-with-recorder)))
+      (podman-runner-run-handle run (list :ended signaled code))
+      (should (equal (podman-runner-tests--entry-categories)
+                     (list category))))))
 
 (ert-deftest podman-runner-tests-run-ended ()
   "A run that is not quiet logs its end, adds a status line and ends last."
@@ -790,6 +821,72 @@ If QUIET is non-nil, the run is quiet."
     (with-current-buffer "*podman-runner events: a*"
       (should (derived-mode-p 'podman-runner-events-mode))
       (should buffer-read-only))))
+
+(ert-deftest podman-runner-tests-events-tag-face ()
+  "The face of the tag shows the category.  The headline has no tag face."
+  (podman-runner-tests--with-events
+    (let* ((stack (podman-runner-stack :workdir "/srv/a/"))
+           (command (podman-runner-podman stack "ps"))
+           (start (podman-runner--start-entry command "*pr-out*" nil))
+           (failed (car (podman-runner--sync-entries command 3 "" ""))))
+      (podman-runner--log "/srv/a/" start)
+      (podman-runner--log "/srv/a/" failed))
+    (with-current-buffer "*podman-runner events: a*"
+      (goto-char (point-min))
+      (should (eq (get-text-property (point) 'face) 'podman-runner-tag-start))
+      (should (eq (get-text-property (+ (point) 6) 'face)
+                  'podman-runner-tag-start))
+      (should-not (get-text-property (+ (point) 7) 'face))
+      (search-forward "[sync]")
+      (let ((tag-start (match-beginning 0)))
+        (should (eq (get-text-property tag-start 'face)
+                    'podman-runner-tag-failure))))))
+
+(ert-deftest podman-runner-tests-events-output-button ()
+  "The printed output buffer of a start entry is a button.  A dry run has none."
+  (podman-runner-tests--with-events
+    (let* ((stack (podman-runner-stack :workdir "/srv/a/"))
+           (command (podman-runner-podman stack "ps"))
+           (start (podman-runner--start-entry command "*pr-out*" nil)))
+      (podman-runner--log "/srv/a/" start)
+      (podman-runner-dry-run command :detail "(dev)"))
+    (with-current-buffer "*podman-runner events: a*"
+      (goto-char (point-min))
+      (search-forward "#<buffer *pr-out*>")
+      (let* ((match-start (match-beginning 0))
+             (match-end (match-end 0))
+             (button (button-at match-start)))
+        (should button)
+        (should (eq (button-type button) 'podman-runner-output))
+        (should (= (button-start button) match-start))
+        (should (= (button-end button) match-end))
+        (should (equal (button-get button 'podman-runner-output-name)
+                       "*pr-out*")))
+      (search-forward "[dry run]")
+      (let ((dry-start (match-beginning 0)))
+        (should-not (next-button dry-start))))))
+
+(ert-deftest podman-runner-tests-events-output-button-push ()
+  "Pushing the button shows the output buffer, or fails if it is gone."
+  (podman-runner-tests--with-events
+    (let* ((stack (podman-runner-stack :workdir "/srv/a/"))
+           (command (podman-runner-podman stack "ps"))
+           (start (podman-runner--start-entry command "*pr-out*" nil))
+           (output (get-buffer-create "*pr-out*")))
+      (unwind-protect
+          (progn
+            (podman-runner--log "/srv/a/" start)
+            (with-current-buffer "*podman-runner events: a*"
+              (let ((button (next-button (point-min))))
+                (push-button (button-start button))))
+            (should (eq (window-buffer (selected-window)) output))
+            (kill-buffer output)
+            (with-current-buffer "*podman-runner events: a*"
+              (let ((button (next-button (point-min))))
+                (should-error (push-button (button-start button))
+                              :type 'user-error))))
+        (when (buffer-live-p output)
+          (kill-buffer output))))))
 
 (ert-deftest podman-runner-tests-log-entry ()
   "A caller adds its own entry with `podman-runner-log'."

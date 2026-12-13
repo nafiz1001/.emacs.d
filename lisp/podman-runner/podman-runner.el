@@ -565,8 +565,14 @@ two tries."
                (:constructor podman-runner--make-entry)
                (:copier nil))
   "An entry of the events log.  KIND and HEADLINE are strings.  BODY is a
-string or nil."
-  kind headline body)
+string or nil.  OUTPUT-NAME is the name of the output buffer of the
+command, or nil.  CATEGORY is the meaning of the entry: `:start',
+`:success', `:failure' or `:note'."
+  kind headline body output-name (category :note))
+
+(defun podman-runner--exit-category (status)
+  "Return the category of an entry for the exit STATUS of a command."
+  (if (eql status 0) :success :failure))
 
 ;; lisp/podman-runner/podman-runner-tests.el tests the entries.
 (defun podman-runner--sync-entries (cmd status output stderr)
@@ -575,11 +581,13 @@ The \"sync\" entry comes first.  If STDERR is not empty, a \"stderr\" entry
 follows."
   (let* ((short (podman-runner--headline cmd))
          (headline (podman-runner--format "%s (exit %s)" short status))
+         (category (podman-runner--exit-category status))
          (sync (podman-runner--make-entry :kind "sync" :headline headline
-                                          :body output))
+                                          :body output :category category))
          (error-entry (podman-runner--make-entry :kind "stderr"
                                                  :headline short
-                                                 :body stderr)))
+                                                 :body stderr
+                                                 :category :failure)))
     (if (let ((size (length stderr)))
           (> size 0))
         (list sync error-entry)
@@ -587,9 +595,10 @@ follows."
 
 (defun podman-runner--start-entry (cmd output-name detail &optional kind)
   "Return the entry for the start of CMD with its output in OUTPUT-NAME.
-The body names the buffer OUTPUT-NAME in its printed form.  DETAIL is the text before the directory in the headline, for example the
-name of the stack.  KIND is the kind of the entry, a tag of the caller,
-or nil for \"start\"."
+The body names the buffer OUTPUT-NAME in its printed form.  DETAIL is
+the text before the directory in the headline, for example the name of
+the stack.  KIND is the kind of the entry, a tag of the caller, or nil
+for \"start\"."
   (let* ((workdir (podman-runner-command-workdir cmd))
          (line (podman-runner-command-line cmd))
          (untrimmed (podman-runner--format "%s %s" (or detail "") workdir))
@@ -598,7 +607,8 @@ or nil for \"start\"."
          (body (podman-runner--format "%s\nOutput in %s\n" line output))
          (entry-kind (or kind "start")))
     (podman-runner--make-entry :kind entry-kind :headline headline
-                               :body body)))
+                               :body body :output-name output-name
+                               :category :start)))
 
 (defun podman-runner--dry-run-entry (cmd detail)
   "Return the entry for the dry run of CMD.  DETAIL is the headline."
@@ -609,13 +619,16 @@ or nil for \"start\"."
 (defun podman-runner--live-start-entry (cmd)
   "Return the entry for the start of CMD, a command that shows live output."
   (let ((short (podman-runner--headline cmd)))
-    (podman-runner--make-entry :kind "start" :headline short)))
+    (podman-runner--make-entry :kind "start" :headline short
+                               :category :start)))
 
 (defun podman-runner--live-end-entry (cmd status)
   "Return the entry for the end of CMD, with exit STATUS, after live output."
   (let* ((short (podman-runner--headline cmd))
-         (headline (podman-runner--format "%s (exit %s)" short status)))
-    (podman-runner--make-entry :kind "sync" :headline headline)))
+         (headline (podman-runner--format "%s (exit %s)" short status))
+         (category (podman-runner--exit-category status)))
+    (podman-runner--make-entry :kind "sync" :headline headline
+                               :category category)))
 
 ;;;;; Runs
 
@@ -641,7 +654,7 @@ If QUIET is non-nil, the run logs only a failure."
          (short (podman-runner--headline cmd))
          (old (podman-runner-run-stderr run))
          (entry (podman-runner--make-entry :kind "stderr" :headline short
-                                           :body text)))
+                                           :body text :category :failure)))
     (setf (podman-runner-run-stderr run) (podman-runner--concat old text))
     (podman-runner--notify run :entry entry)
     (podman-runner--notify run :stderr text)))
@@ -659,8 +672,10 @@ signal number.  Ignore the event if RUN has ended already."
            (kind (podman-runner--format "%s %d" word code))
            (line (podman-runner--format "\nProcess finished: %s [%s]\n"
                                         short kind))
-           (entry (podman-runner--make-entry :kind kind :headline short))
            (status (and (not signaled) code))
+           (category (podman-runner--exit-category status))
+           (entry (podman-runner--make-entry :kind kind :headline short
+                                             :category category))
            ;; A quiet process is for a check that runs often, such as a
            ;; linter.  A linter exits with 1 if it finds errors in the
            ;; code, and a new check kills the earlier process with a
@@ -763,7 +778,8 @@ The event is `(:step KIND HEADLINE COMMAND-LINE)'."
          (label (podman-runner-chain-label chain))
          (headline (podman-runner--format "step %d/%d" index total))
          (entry (podman-runner--make-entry :kind "steps failed"
-                                           :headline headline)))
+                                           :headline headline
+                                           :category :failure)))
     (setf (podman-runner-chain-state chain) :failed)
     (podman-runner--notify chain :entry entry)
     (podman-runner--notify chain :failed label index total)))
@@ -811,6 +827,35 @@ and `(:done LABEL)' when all the steps passed."
 
 ;;;; View
 
+(defgroup podman-runner nil
+  "Run podman and podman-compose commands for a compose stack."
+  :group 'tools)
+
+(defface podman-runner-tag-start
+  '((t :inherit font-lock-function-name-face))
+  "Face of the tag of an events entry for the start of a command.")
+
+(defface podman-runner-tag-success
+  '((t :inherit success))
+  "Face of the tag of an events entry for a command that succeeded.")
+
+(defface podman-runner-tag-failure
+  '((t :inherit error))
+  "Face of the tag of an events entry for a failure or standard error.")
+
+(defface podman-runner-tag-note
+  '((t :inherit shadow))
+  "Face of the tag of an events entry that only informs, such as a dry run.")
+
+;; lisp/podman-runner/podman-runner-tests.el tests the tag faces.
+(defun podman-runner--tag-face (category)
+  "Return the face of the tag of an events entry in CATEGORY."
+  (cl-ecase category
+    (:start 'podman-runner-tag-start)
+    (:success 'podman-runner-tag-success)
+    (:failure 'podman-runner-tag-failure)
+    (:note 'podman-runner-tag-note)))
+
 (define-derived-mode podman-runner-events-mode special-mode
   "Podman-Runner-Events"
   "Mode of the events buffer of podman-runner."
@@ -842,15 +887,38 @@ The current buffer must be the buffer of WINDOW."
         (position (window-point window)))
     (= position end)))
 
+;; lisp/podman-runner/podman-runner-tests.el tests the button.
+(defun podman-runner--buttonize-output (entry start end)
+  "Make the output buffer of ENTRY, between START and END, a button.
+The text is the printed form of the buffer.  Do nothing if ENTRY names
+no output buffer."
+  (let ((output-name (podman-runner-entry-output-name entry)))
+    (when output-name
+      (let ((repr (podman-runner--buffer-repr output-name)))
+        (save-excursion
+          (goto-char end)
+          ;; The output line is the last line of the body.
+          (when (search-backward repr start t)
+            (let ((button-start (match-beginning 0))
+                  (button-end (match-end 0)))
+              (make-text-button button-start button-end
+                                :type 'podman-runner-output
+                                'podman-runner-output-name output-name))))))))
+
 (defun podman-runner--insert-entry (workdir entry time)
   "Add the log ENTRY, made at TIME, to the events buffer of WORKDIR.
-The entry has the line \"[KIND] TIME HEADLINE\" and then BODY.  Like
-Eglot, only the windows with the point at the end follow the buffer."
+The entry has the line \"[KIND] TIME HEADLINE\" and then BODY.  The face
+of [KIND] shows the category of ENTRY.  Like Eglot, only the windows with
+the point at the end follow the buffer."
   (let* ((buffer (podman-runner--events-buffer workdir))
          (kind (podman-runner-entry-kind entry))
          (headline (podman-runner-entry-headline entry))
          (body (podman-runner-entry-body entry))
-         (head (format "[%s] %s %s\n" kind time headline))
+         (category (podman-runner-entry-category entry))
+         (face (podman-runner--tag-face category))
+         (tag (format "[%s]" kind))
+         (styled-tag (propertize tag 'face face))
+         (head (format "%s %s %s\n" styled-tag time headline))
          (tail (or body ""))
          (text (concat head tail))
          (ends-with-newline (string-suffix-p "\n" text)))
@@ -861,9 +929,12 @@ Eglot, only the windows with the point at the end follow the buffer."
                                     windows)))
         (save-excursion
           (goto-char (point-max))
-          (insert text)
-          (unless ends-with-newline
-            (insert "\n")))
+          (let ((start (point)))
+            (insert text)
+            (unless ends-with-newline
+              (insert "\n"))
+            (let ((end (point)))
+              (podman-runner--buttonize-output entry start end))))
         (dolist (window following)
           (set-window-point window (point-max)))))))
 
@@ -931,15 +1002,30 @@ the chain failed."
   (let ((time (podman-runner--timestamp)))
     (podman-runner--insert-entry workdir entry time)))
 
+;; lisp/podman-runner/podman-runner-tests.el tests the button.
+(defun podman-runner--visit-output (button)
+  "Show the output buffer that BUTTON in the events buffer names."
+  (let* ((name (button-get button 'podman-runner-output-name))
+         (buffer (get-buffer name)))
+    (unless buffer
+      (user-error "Buffer %s does not exist" name))
+    (pop-to-buffer buffer)))
+
+(define-button-type 'podman-runner-output
+  'action #'podman-runner--visit-output
+  'help-echo "Show the output buffer"
+  'follow-link t)
+
 (cl-defun podman-runner-log (stack &key kind headline body)
   "Add an entry to the events buffer of STACK.
-The entry has the line \"[KIND] TIME HEADLINE\" and then BODY."
+The entry has the line \"[KIND] TIME HEADLINE\" and then BODY.  It is
+the start of a command of the caller."
   (cl-check-type stack podman-runner-stack)
   (cl-check-type kind string)
   (cl-check-type headline string)
   (let ((workdir (podman-runner-stack-workdir stack))
         (entry (podman-runner--make-entry :kind kind :headline headline
-                                          :body body)))
+                                          :body body :category :start)))
     (podman-runner--log workdir entry)))
 
 ;;;;; Synchronous lookups
@@ -1100,7 +1186,8 @@ Never signal an error: it must not stop `kill-emacs' or `kill-buffer'."
       (condition-case err
           (let* ((workdir (podman-runner-command-workdir stop))
                  (entry (podman-runner--make-entry :kind "stop"
-                                                   :headline id)))
+                                                   :headline id
+                                                   :category :start)))
             (podman-runner--log workdir entry)
             (podman-runner-run-sync stop))
         (error
@@ -1446,7 +1533,8 @@ Do nothing if the buffer of CHAIN is dead."
                 (command-line (nth 3 event))
                 (entry (podman-runner--make-entry :kind kind
                                                   :headline headline
-                                                  :body command-line)))
+                                                  :body command-line
+                                                  :category :start)))
            (podman-runner--log workdir entry)
            (podman-runner--insert-step-header buffer kind headline))))
       (:entry
