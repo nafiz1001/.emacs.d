@@ -1227,7 +1227,7 @@ switch to it."
       (let* ((command (freezeman--psql-command stack))
              (words (podman-runner-command-words command))
              (headline (format "(db) %s" root))
-             (command-line (podman-runner-shell-command command)))
+             (command-line (podman-runner-command-line command)))
         ;; sql.el starts the process.  Log the command that it gets.
         (podman-runner-log stack :kind "psql" :headline headline
                            :body command-line)
@@ -1292,13 +1292,12 @@ dape configuration."
   "Run the Django server of the checkout ROOT in its comint buffer.
 Kill the buffer of an earlier server first."
   (let* ((stack (freezeman--current-dev-stack root))
-         (server (freezeman--runserver-command stack))
-         (command (podman-runner-shell-command server)))
+         (server (freezeman--runserver-command stack)))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer freezeman--runserver-buffer)
-    (podman-runner-track server)
-    (async-shell-command command freezeman--runserver-buffer)
-    (let* ((buffer (get-buffer freezeman--runserver-buffer))
+    (let* ((buffer (podman-runner-async-shell-command
+                    server :buffer freezeman--runserver-buffer
+                    :kind "runserver" :detail "(dev)"))
            (process (and buffer (get-buffer-process buffer))))
       ;; pdb prints the file names of `dev'.  They are the host file
       ;; names, because `dev' mounts the checkout at its host path.
@@ -1320,13 +1319,12 @@ run `freezeman-npm-ci'."
   (let* ((root (freezeman--root))
          (default-directory root)
          (stack (freezeman--current-dev-stack root))
-         (npm (freezeman--npm-start-command stack))
-         (command (podman-runner-shell-command npm)))
+         (npm (freezeman--npm-start-command stack)))
     (freezeman--ensure-dev root)
     (freezeman--kill-buffer freezeman--npm-start-buffer)
-    (podman-runner-track npm)
-    (async-shell-command command freezeman--npm-start-buffer)
-    (let ((buffer (get-buffer freezeman--npm-start-buffer)))
+    (let ((buffer (podman-runner-async-shell-command
+                   npm :buffer freezeman--npm-start-buffer
+                   :kind "npm start" :detail "(dev)")))
       (freezeman--run-log-buffer-hook buffer))))
 
 (defvar freezeman--manage-shell-process nil
@@ -1539,7 +1537,7 @@ Start `dev' first if it does not run."
     (podman-runner-track server-command)
     ;; Log the command that Eglot gets.
     (let ((headline (format "(dev) %s" root))
-          (command-line (podman-runner-shell-command server-command)))
+          (command-line (podman-runner-command-line server-command)))
       (podman-runner-log stack :kind "eglot" :headline headline
                          :body command-line))
     (freezeman--eglot-contact-words words python tsserver-path)))
@@ -1716,7 +1714,7 @@ the dape configuration."
       (podman-runner-track adapter)
       ;; Log the command that dape gets.
       (let ((headline (format "(dev) %s" root))
-            (command-line (podman-runner-shell-command adapter)))
+            (command-line (podman-runner-command-line adapter)))
         (podman-runner-log stack :kind "dape" :headline headline
                            :body command-line))
       (dape config))))
@@ -1835,17 +1833,12 @@ In a dry run, start nothing and return the list of words."
         (podman-runner-dry-run command :detail "(dev)")
       (freezeman--ensure-dev root)
       (let ((headline (format "(dev) %s" (or node-id "all tests")))
-            (command-line (podman-runner-shell-command command))
-            ;; pytest prints the file names relative to backend/.  So
-            ;; compilation-mode finds them from there.
-            (default-directory backend)
             (compilation-buffer-name-function
              #'freezeman--pytest-buffer-name))
-        ;; compile starts the process.  Log the command that it gets.
-        (podman-runner-log stack :kind "pytest" :headline headline
-                           :body command-line)
-        (podman-runner-track command)
-        (compile command-line)))))
+        ;; pytest prints the file names relative to backend/.  So
+        ;; compilation-mode finds them from there.
+        (podman-runner-compile command :directory backend :kind "pytest"
+                               :detail headline)))))
 
 (defun freezeman--collect-tests (root)
   "Return the tests that pytest collects in `dev' of the checkout ROOT.

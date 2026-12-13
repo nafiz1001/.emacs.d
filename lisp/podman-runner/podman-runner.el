@@ -54,6 +54,10 @@
 ;;   default), `podman-runner-run-process' (a command in a buffer of the
 ;;   caller) and `podman-runner-dry-run' (logs a command and starts
 ;;   nothing).  The last two return a `podman-runner-run' (or nothing).
+;;   `podman-runner-async-shell-command' and `podman-runner-compile' give
+;;   the command line to `async-shell-command' and `compile'.  They log
+;;   and track the command, and return the output buffer.  Each runner
+;;   that logs a start takes :kind, a tag of the caller for the log entry.
 ;;   `podman-runner-subscribe' adds a function that gets the object and an
 ;;   event.  A run tells `(:ended STATUS)' last, when its process ended and
 ;;   `podman-runner-run-stderr' is complete.  STATUS is the exit status,
@@ -66,7 +70,7 @@
 ;;   :retry is the maximum number of tries of the step, and :retry-delay is
 ;;   the number of seconds between two tries.  The function returns the
 ;;   `podman-runner-chain'.
-;; - Text of a command: `podman-runner-shell-command' and
+;; - Text of a command: `podman-runner-command-line' and
 ;;   `podman-runner-subcommand'.
 ;; - A shell in a container through TRAMP: `podman-runner-tramp-shell'.
 ;;
@@ -96,10 +100,11 @@
 ;; (`kill-buffer-hook'), or when a run in a buffer replaces a live
 ;; process (`podman-runner-run-comint').  Emacs finds the ids in the
 ;; `process-command' of the process: `podman-runner-command-ids' scans
-;; its words and shell strings.  `podman-runner-run-process' tracks the
-;; command that it starts.  For another launcher (`async-shell-command',
-;; `compile', Eglot, `run-python'), call `podman-runner-track' on the
-;; command before the launch.  The stop is logged in the events buffer.
+;; its words and shell strings.  `podman-runner-run-process',
+;; `podman-runner-async-shell-command' and `podman-runner-compile' track
+;; the command that they start.  For another launcher (Eglot, dape,
+;; `run-python', sql.el), call `podman-runner-track' on the command
+;; before the launch.  The stop is logged in the events buffer.
 ;;
 ;; Limits:
 ;; - A process that a launcher deletes without a buffer kill, for example
@@ -309,7 +314,7 @@ Only a compose command has \"-f FILE\" pairs.  `make-process',
   (let ((quoted (mapcar #'podman-runner--shell-quote words)))
     (podman-runner--join quoted " ")))
 
-(defun podman-runner-shell-command (cmd)
+(defun podman-runner-command-line (cmd)
   "Return the full command line of CMD, quoted for a shell.
 You can paste it into a terminal.  Example:
 
@@ -573,21 +578,24 @@ follows."
         (list sync error-entry)
       (list sync))))
 
-(defun podman-runner--start-entry (cmd output-name detail)
+(defun podman-runner--start-entry (cmd output-name detail &optional kind)
   "Return the entry for the start of CMD with its output in OUTPUT-NAME.
 DETAIL is the text before the directory in the headline, for example the
-name of the stack."
+name of the stack.  KIND is the kind of the entry, a tag of the caller,
+or nil for \"start\"."
   (let* ((workdir (podman-runner-command-workdir cmd))
-         (line (podman-runner-shell-command cmd))
+         (line (podman-runner-command-line cmd))
          (untrimmed (podman-runner--format "%s %s" (or detail "") workdir))
          (headline (podman-runner--trim untrimmed))
          (body (podman-runner--format "%s\nOutput in %s\n" line
-                                      output-name)))
-    (podman-runner--make-entry :kind "start" :headline headline :body body)))
+                                      output-name))
+         (entry-kind (or kind "start")))
+    (podman-runner--make-entry :kind entry-kind :headline headline
+                               :body body)))
 
 (defun podman-runner--dry-run-entry (cmd detail)
   "Return the entry for the dry run of CMD.  DETAIL is the headline."
-  (let* ((line (podman-runner-shell-command cmd))
+  (let* ((line (podman-runner-command-line cmd))
          (headline (podman-runner--trim (or detail ""))))
     (podman-runner--make-entry :kind "dry run" :headline headline :body line)))
 
@@ -721,7 +729,7 @@ The event is `(:step KIND HEADLINE COMMAND-LINE)'."
          (tries (podman-runner-chain-tries chain))
          (index (podman-runner-chain-index chain))
          (total (podman-runner-chain-total chain))
-         (line (podman-runner-shell-command command))
+         (line (podman-runner-command-line command))
          (command-line (podman-runner--concat line "\n"))
          (short (podman-runner--headline command))
          (kind (if (> tries 1)
@@ -1058,9 +1066,9 @@ while it runs.  Emacs waits for \"up\" to end."
 
 (defun podman-runner-track (cmd)
   "Stop the container processes of CMD when Emacs exits or its buffer dies.
-Do it for each launch of CMD that `podman-runner-run-process' does not
-do, for example `async-shell-command' and Eglot.  Do nothing if CMD has no
-id.  Return CMD."
+Do it for each launch of CMD that the runners of podman-runner do not
+do, for example Eglot and `run-python'.  Do nothing if CMD has no id.
+Return CMD."
   (cl-check-type cmd podman-runner-command)
   (let ((id (podman-runner-command-id cmd))
         (stop (podman-runner-command-stop cmd)))
@@ -1126,7 +1134,7 @@ Return the words of CMD.  DETAIL is the text of the headline, for
 example the name of the stack."
   (cl-check-type cmd podman-runner-command)
   (let* ((workdir (podman-runner-command-workdir cmd))
-         (line (podman-runner-shell-command cmd))
+         (line (podman-runner-command-line cmd))
          (entry (podman-runner--dry-run-entry cmd detail)))
     (message "%s" line)
     (podman-runner--log workdir entry)
@@ -1278,11 +1286,12 @@ If a process of the buffer runs, ask the user to kill it."
     buffer))
 
 (cl-defun podman-runner-run-comint
-    (cmd &key buffer detail (type 'pty) (display #'pop-to-buffer))
+    (cmd &key buffer detail kind (type 'pty) (display #'pop-to-buffer))
   "Start CMD in the comint buffer named BUFFER.  Return its run.
 The buffer is empty before the start.  DETAIL is the text of the
-headline of the log entry.  TYPE is the connection type.  DISPLAY is a
-function that shows the buffer after the start, or nil."
+headline of the log entry.  KIND is the kind of the log entry, a tag of
+the caller, or nil for \"start\".  TYPE is the connection type.  DISPLAY
+is a function that shows the buffer after the start, or nil."
   (cl-check-type cmd podman-runner-command)
   (cl-check-type buffer string)
   (let ((workdir (podman-runner-command-workdir cmd)))
@@ -1290,13 +1299,65 @@ function that shows the buffer after the start, or nil."
     (podman-runner--require-program cmd)
     (let* ((output (podman-runner--prepare-buffer buffer workdir))
            (output-name (buffer-name output))
-           (entry (podman-runner--start-entry cmd output-name detail)))
+           (entry (podman-runner--start-entry cmd output-name detail kind)))
       (podman-runner--log workdir entry)
       (let ((run (podman-runner-run-process
                   cmd :buffer output :type type)))
         (when display
           (funcall display output))
         run))))
+
+;;;;; Launchers that take a shell string
+
+;; `async-shell-command' and `compile' take one string for a shell.  They
+;; start the process themselves, so podman-runner does not see it.
+;; lisp/podman-runner/podman-runner-tests.el tests these functions with
+;; stubs of the launchers.
+
+(defun podman-runner--launch-shell-string (cmd output-name kind detail)
+  "Prepare the launch of CMD by a shell-string launcher.  Return its line.
+Check its program, track it and log its start with KIND and DETAIL.
+OUTPUT-NAME is the name of the buffer of the launcher."
+  (podman-runner--require-program cmd)
+  (podman-runner-track cmd)
+  (let ((workdir (podman-runner-command-workdir cmd))
+        (entry (podman-runner--start-entry cmd output-name detail kind)))
+    (podman-runner--log workdir entry))
+  (podman-runner-command-line cmd))
+
+(cl-defun podman-runner-async-shell-command
+    (cmd &key buffer directory kind detail)
+  "Run CMD with `async-shell-command' in the buffer named BUFFER.
+Return the output buffer.  If BUFFER is nil, use the buffer of
+`async-shell-command'.  The command runs in DIRECTORY, or in the
+directory of CMD if DIRECTORY is nil.  KIND is the kind of the log
+entry, a tag of the caller, or nil for \"start\".  DETAIL is the text of
+the headline of the log entry.  Track CMD (see `podman-runner-track')."
+  (cl-check-type cmd podman-runner-command)
+  (cl-check-type buffer (or null string))
+  (let* ((default-directory (or directory
+                                (podman-runner-command-workdir cmd)))
+         (output-name (or buffer shell-command-buffer-name-async))
+         (line (podman-runner--launch-shell-string cmd output-name kind
+                                                   detail)))
+    (async-shell-command line buffer)
+    (get-buffer output-name)))
+
+(cl-defun podman-runner-compile (cmd &key directory kind detail)
+  "Run CMD with `compile'.  Return the compilation buffer.
+The command runs in DIRECTORY, or in the directory of CMD if DIRECTORY
+is nil.  KIND is the kind of the log entry, a tag of the caller, or nil
+for \"start\".  DETAIL is the text of the headline of the log entry.
+Track CMD (see `podman-runner-track')."
+  (cl-check-type cmd podman-runner-command)
+  ;; `compilation-mode' finds the file names of the output relative to
+  ;; this directory.
+  (let* ((default-directory (or directory
+                                (podman-runner-command-workdir cmd)))
+         ;; `compile' names its buffer only when it starts.
+         (line (podman-runner--launch-shell-string cmd "the compilation"
+                                                   kind detail)))
+    (compile line)))
 
 ;;;;; Steps
 

@@ -120,12 +120,12 @@ Use it in `podman-runner-tests--with-sh'."
     (should (equal (podman-runner-command-words compose)
                    '("podman-compose" "-f" "/a b/x.yaml" "-f" "/c.yaml"
                      "exec" "db" "sh" "-c" "ls -l")))
-    (should (equal (podman-runner-shell-command compose)
+    (should (equal (podman-runner-command-line compose)
                    (concat "podman-compose -f /a\\ b/x.yaml -f /c.yaml"
                            " exec db sh -c ls\\ -l")))
     (should (equal (podman-runner--headline compose)
                    "podman-compose exec db sh -c ls\\ -l"))
-    (should (equal (podman-runner-shell-command volume)
+    (should (equal (podman-runner-command-line volume)
                    "podman volume rm x"))
     (should (equal (podman-runner--headline volume)
                    "podman volume rm x"))
@@ -338,6 +338,7 @@ Use it in `podman-runner-tests--with-sh'."
          (command (podman-runner-podman stack "images"))
          (start (podman-runner--start-entry command "*out*" "(dev)"))
          (bare (podman-runner--start-entry command "*out*" nil))
+         (tagged (podman-runner--start-entry command "*out*" nil "pytest"))
          (dry (podman-runner--dry-run-entry command " (dev) "))
          (live-start (podman-runner--live-start-entry command))
          (live-end (podman-runner--live-end-entry command 1)))
@@ -347,6 +348,7 @@ Use it in `podman-runner-tests--with-sh'."
     (should (equal (podman-runner-entry-body start)
                    "podman images\nOutput in *out*\n"))
     (should (equal (podman-runner-entry-headline bare) "/srv/freezeman/"))
+    (should (equal (podman-runner-entry-kind tagged) "pytest"))
     (should (equal (podman-runner-entry-kind dry) "dry run"))
     (should (equal (podman-runner-entry-headline dry) "(dev)"))
     (should (equal (podman-runner-entry-body dry) "podman images"))
@@ -1060,7 +1062,7 @@ BUFFER and the WORKDIR bound.  The macro cleans up."
   (let* ((stack (podman-runner-tests--stack))
          (one (podman-runner-exec stack :service "dev" :command '("ls")
                                   :id "id-one"))
-         (line (podman-runner-shell-command one)))
+         (line (podman-runner-command-line one)))
     (should (equal (podman-runner-command-ids
                     (podman-runner-command-words one))
                    '("id-one")))
@@ -1170,6 +1172,106 @@ BUFFER and the WORKDIR bound.  The macro cleans up."
       (cl-letf (((symbol-function 'podman-runner-run-sync)
                  (lambda (_stop) (user-error "podman is not installed"))))
         (podman-runner--stop-id "er-1")))))
+
+;;;; Controller: launchers that take a shell string
+
+(defvar podman-runner-tests--launches nil
+  "Calls of the stubbed launchers, newest first.
+Each call is (FUNCTION DEFAULT-DIRECTORY . ARGS).")
+
+(defun podman-runner-tests--stub-launcher (function)
+  "Return a stub of the launcher FUNCTION that saves its calls.
+The stub returns the buffer \"*pr-compilation*\", as `compile' returns its
+buffer."
+  (lambda (&rest args)
+    (push (append (list function default-directory) args)
+          podman-runner-tests--launches)
+    (get-buffer-create "*pr-compilation*")))
+
+(defmacro podman-runner-tests--with-launchers (&rest body)
+  "Run BODY with stubs of `async-shell-command' and `compile'.
+`executable-find' finds each program.  Each id is tracked in an empty
+registry."
+  (declare (indent 0))
+  `(let ((podman-runner-tests--launches nil)
+         (async-stub (podman-runner-tests--stub-launcher
+                      'async-shell-command))
+         (compile-stub (podman-runner-tests--stub-launcher 'compile)))
+     (podman-runner-tests--with-tracking
+       (cl-letf (((symbol-function 'async-shell-command) async-stub)
+                 ((symbol-function 'compile) compile-stub)
+                 ((symbol-function 'executable-find)
+                  (lambda (_program) "/bin/x")))
+         (unwind-protect
+             (progn ,@body)
+           (dolist (name '("*pr-out*" "*pr-compilation*"))
+             (when (get-buffer name)
+               (kill-buffer name))))))))
+
+(ert-deftest podman-runner-tests-async-shell-command ()
+  "The launcher gets the line in the directory, logs the kind and tracks."
+  (podman-runner-tests--with-launchers
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("ls")
+                                    :id "as-1"))
+           (line (podman-runner-command-line cmd))
+           (output (get-buffer-create "*pr-out*"))
+           (returned (podman-runner-async-shell-command
+                      cmd :buffer "*pr-out*" :kind "npm start"
+                      :detail "(dev)"))
+           (text (podman-runner-tests--events-text "freezeman")))
+      (should (eq returned output))
+      (should (equal podman-runner-tests--launches
+                     (list (list 'async-shell-command "/srv/freezeman/"
+                                 line "*pr-out*"))))
+      (should (string-match-p
+               "^\\[npm start\\] [0-9:.]+ (dev) /srv/freezeman/$" text))
+      (should (string-search (concat line "\nOutput in *pr-out*\n") text))
+      (should (eq (gethash "as-1" podman-runner--tracked)
+                  (podman-runner-command-stop cmd))))))
+
+(ert-deftest podman-runner-tests-async-shell-command-directory ()
+  "DIRECTORY replaces the directory of the command.  The kind is start."
+  (podman-runner-tests--with-launchers
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-podman stack "ps")))
+      (podman-runner-async-shell-command cmd :buffer "*pr-out*"
+                                         :directory "/elsewhere/")
+      (should (equal (nth 1 (car podman-runner-tests--launches))
+                     "/elsewhere/"))
+      (should (string-match-p
+               "^\\[start\\] [0-9:.]+ /srv/freezeman/$"
+               (podman-runner-tests--events-text "freezeman"))))))
+
+(ert-deftest podman-runner-tests-compile ()
+  "`compile' gets the line in DIRECTORY.  Return its buffer."
+  (podman-runner-tests--with-launchers
+    (let* ((stack (podman-runner-tests--stack))
+           (cmd (podman-runner-exec stack :service "dev" :command '("pytest")
+                                    :id "co-1"))
+           (line (podman-runner-command-line cmd))
+           (returned (podman-runner-compile cmd :directory "/b/"
+                                            :kind "pytest" :detail "(dev) t"))
+           (text (podman-runner-tests--events-text "freezeman")))
+      (should (eq returned (get-buffer "*pr-compilation*")))
+      (should (equal podman-runner-tests--launches
+                     (list (list 'compile "/b/" line))))
+      (should (string-match-p
+               "^\\[pytest\\] [0-9:.]+ (dev) t /srv/freezeman/$" text))
+      (should (gethash "co-1" podman-runner--tracked)))))
+
+(ert-deftest podman-runner-tests-launchers-need-program ()
+  "A missing program signals `user-error' and starts no launcher."
+  (podman-runner-tests--with-launchers
+    (cl-letf (((symbol-function 'executable-find) #'ignore))
+      (let* ((stack (podman-runner-tests--stack))
+             (cmd (podman-runner-exec stack :service "dev" :command '("ls")
+                                      :id "np-1")))
+        (should-error (podman-runner-async-shell-command cmd)
+                      :type 'user-error)
+        (should-error (podman-runner-compile cmd) :type 'user-error)
+        (should-not podman-runner-tests--launches)
+        (should (= (hash-table-count podman-runner--tracked) 0))))))
 
 (ert-deftest podman-runner-tests-stop-script-on-host ()
   "The stop script ends the processes with the id, and no other."
