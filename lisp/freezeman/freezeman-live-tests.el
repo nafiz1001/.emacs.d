@@ -12,7 +12,7 @@
 ;; `dev', and write files in logs/emacs-tmp/ of the checkout.  Run from
 ;; the root of the Emacs configuration, outside any sandbox:
 ;;
-;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch --eval '(package-activate-all)' -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
+;;   FREEZEMAN_ROOT=/path/to/freezeman emacs -Q --batch --eval '(package-activate-all)' -L lisp/podman-lib -L lisp/freezeman -l lisp/freezeman/freezeman-live-tests.el -f ert-run-tests-batch-and-exit
 ;;
 ;; To run only the dape tests, replace "-f ert-run-tests-batch-and-exit"
 ;; with "--eval '(ert-run-tests-batch-and-exit \"dape\")'".
@@ -275,8 +275,8 @@ An HTTP error status is an answer too.")
          (stack (freezeman--current-dev-stack root))
          (probe (freezeman--dev-exec-no-pty stack nil "python" "-c"
                                             freezeman-live-tests--probe-script))
-         (result (podman-runner-run-sync probe)))
-    (podman-runner-result-ok-p result)))
+         (result (podman-lib-run-sync probe)))
+    (podman-lib-result-ok-p result)))
 
 (defun freezeman-live-tests--server-silent-p ()
   "Return non-nil if no server in `dev' answers on port 8001."

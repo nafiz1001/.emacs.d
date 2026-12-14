@@ -1091,33 +1091,33 @@ to the idea heading."
 ;; Commands to run the Freezeman backend, frontend and shell, and the
 ;; Eglot servers, in the dev container of the checkout, and its podman
 ;; commands (lisp/freezeman).  M-x freezeman opens a transient menu of
-;; them.  freezeman requires podman-runner (lisp/podman-runner), the
-;; engine that runs the podman commands, and podman-runner-menu
-;; (lisp/podman-runner-menu), the podman menu, so the load path has all
-;; three.  No hook starts Eglot: l in the menu starts it for the buffer.
+;; them.  freezeman requires podman-lib (lisp/podman-lib), the engine
+;; that runs the podman commands, and podman-menu (lisp/podman-menu),
+;; the podman menu, so the load path has all three.  No hook starts
+;; Eglot: l in the menu starts it for the buffer.
 (use-package freezeman
   :ensure nil
-  :load-path ("lisp/podman-runner" "lisp/podman-runner-menu"
+  :load-path ("lisp/podman-lib" "lisp/podman-menu"
               "lisp/freezeman")
   :commands (freezeman)
-  :hook ((podman-runner-events-mode freezeman-log-buffer
-                                    podman-runner-menu-log-buffer)
+  :hook ((podman-lib-events-mode freezeman-log-buffer
+                                 podman-menu-log-buffer)
          . my/so-long-minor-mode-keep-colors))
 
-;; M-x podman-runner-menu opens a transient menu of the podman commands of
+;; M-x podman-menu opens a transient menu of the podman commands of
 ;; the project of the current buffer.  A project declares its compose
-;; stacks in .dir-locals.el (see the Commentary of podman-runner-menu.el).
-;; The predicate is in :autoload and :init, so Emacs knows the value of
-;; `podman-runner-menu-project' is safe before the package loads.  Else
+;; stacks in .dir-locals.el (see the Commentary of podman-menu.el).
+;; The predicate is in :autoload and :init, so Emacs knows the value
+;; of `podman-menu-project' is safe before the package loads.  Else
 ;; each file of a project that declares it asks about it.
-(use-package podman-runner-menu
+(use-package podman-menu
   :ensure nil
-  :load-path ("lisp/podman-runner" "lisp/podman-runner-menu")
-  :commands (podman-runner-menu)
-  :autoload (podman-runner-menu-project-spec-p)
+  :load-path ("lisp/podman-lib" "lisp/podman-menu")
+  :commands (podman-menu)
+  :autoload (podman-menu-project-spec-p)
   :init
-  (put 'podman-runner-menu-project 'safe-local-variable
-       #'podman-runner-menu-project-spec-p))
+  (put 'podman-menu-project 'safe-local-variable
+       #'podman-menu-project-spec-p))
 
 ;;; Late Init
 
