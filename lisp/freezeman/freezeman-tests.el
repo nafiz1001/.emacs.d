@@ -1057,6 +1057,17 @@ text of the checked buffer."
     (let ((freezeman-project-root nil))
       (should-not (freezeman--menu-project root)))))
 
+(ert-deftest freezeman-podman-tests-menu-project-case ()
+  "On a file system that ignores case, the case of the directory does not
+matter.  On one that keeps it, it does."
+  (let ((freezeman-project-root "/srv/freezeman/"))
+    (cl-letf (((symbol-function 'file-name-case-insensitive-p)
+               (lambda (_file) t)))
+      (should (freezeman--menu-project "/SRV/Freezeman/backend/")))
+    (cl-letf (((symbol-function 'file-name-case-insensitive-p)
+               (lambda (_file) nil)))
+      (should-not (freezeman--menu-project "/SRV/Freezeman/backend/")))))
+
 (ert-deftest freezeman-podman-tests-menu-project-detected ()
   "Without the option, the checkout is found from the directory."
   (freezeman-tests--with-checkout t

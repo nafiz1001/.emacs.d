@@ -1109,10 +1109,17 @@ to the idea heading."
 ;; M-x podman-runner-menu opens a transient menu of the podman commands of
 ;; the project of the current buffer.  A project declares its compose
 ;; stacks in .dir-locals.el (see the Commentary of podman-runner-menu.el).
+;; The predicate is in :autoload and :init, so Emacs knows the value of
+;; `podman-runner-menu-project' is safe before the package loads.  Else
+;; each file of a project that declares it asks about it.
 (use-package podman-runner-menu
   :ensure nil
   :load-path ("lisp/podman-runner" "lisp/podman-runner-menu")
-  :commands (podman-runner-menu))
+  :commands (podman-runner-menu)
+  :autoload (podman-runner-menu-project-spec-p)
+  :init
+  (put 'podman-runner-menu-project 'safe-local-variable
+       #'podman-runner-menu-project-spec-p))
 
 ;;; Late Init
 

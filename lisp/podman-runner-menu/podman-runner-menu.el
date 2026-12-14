@@ -161,7 +161,8 @@ WORKDIR, for the buffer names) and ENTRIES (a list of
 It has :files and :project, and may have :service and :command.  No
 other key is allowed."
   (and (podman-runner-menu--proper-list-p plist)
-       (cl-evenp (length plist))
+       (let ((size (length plist)))
+         (cl-evenp size))
        (let ((keys (cl-loop for (key) on plist by #'cddr
                             collect key)))
          (and (member :files keys)
@@ -177,9 +178,11 @@ other key is allowed."
 (defun podman-runner-menu--stack-item-p (item)
   "Return non-nil if ITEM is (NAME . STACK-PLIST) of a project."
   (and (consp item)
-       (car item)
-       (symbolp (car item))
-       (podman-runner-menu--stack-spec-p (cdr item))))
+       (let ((name (car item))
+             (plist (cdr item)))
+         (and name
+              (symbolp name)
+              (podman-runner-menu--stack-spec-p plist)))))
 
 (defun podman-runner-menu-project-spec-p (spec)
   "Return non-nil if SPEC has the shape of a project.
@@ -187,8 +190,10 @@ SPEC is (:stacks ((NAME :files FILES :project PROJECT [:service S]
 [:command C]) ...)).  Only the shape is checked, with symbols, strings
 and lists.  So it is a safe value of `podman-runner-menu-project'."
   (and (podman-runner-menu--proper-list-p spec)
-       (= (length spec) 2)
-       (eq (car spec) :stacks)
+       (let ((size (length spec))
+             (key (car spec)))
+         (and (= size 2)
+              (eq key :stacks)))
        (let ((stacks (cadr spec)))
          (and (podman-runner-menu--proper-list-p stacks)
               stacks
@@ -201,11 +206,12 @@ ITEM is (NAME . STACK-PLIST), as in `podman-runner-menu-project-spec-p'."
          (plist (cdr item))
          (files (cl-getf plist :files))
          (project (cl-getf plist :project))
+         (service (cl-getf plist :service))
+         (command (cl-getf plist :command))
          (stack (podman-runner-stack :workdir workdir :files files
                                      :project project)))
     (podman-runner-menu--make-entry :name name :stack stack
-                                    :service (cl-getf plist :service)
-                                    :command (cl-getf plist :command))))
+                                    :service service :command command)))
 
 ;; lisp/podman-runner-menu/podman-runner-menu-tests.el tests the Model
 ;; (specs, projects, stacks, arguments) and the Controller (lookup,
@@ -247,7 +253,9 @@ is the first.  The entry NAME is the one that
          (current (podman-runner-menu-project-entry project name))
          (current-name (podman-runner-menu-entry-name current))
          (position (cl-position current-name names))
-         (next (mod (1+ position) (length names))))
+         (following (1+ position))
+         (count (length names))
+         (next (mod following count)))
     (nth next names)))
 
 ;;;;; Arguments of the commands
@@ -255,8 +263,9 @@ is the first.  The entry NAME is the one that
 (defun podman-runner-menu-in-service-args (subcommand flags service words)
   "Return the compose arguments that run WORDS in SERVICE.
 SUBCOMMAND is exec or run.  FLAGS are the flags of the subcommand."
-  (let ((tail (cons service words)))
-    (append (list subcommand) flags tail)))
+  (let ((head (list subcommand))
+        (tail (cons service words)))
+    (append head flags tail)))
 
 (defun podman-runner-menu-exec-id (project-name service)
   "Return the podman-runner id of the exec menu command in SERVICE.
@@ -330,7 +339,9 @@ Return nil if there is none."
          (found (dir-locals-find-file as-directory)))
     (cond
      ((stringp found) (file-name-directory found))
-     ((consp found) (file-name-as-directory (car found))))))
+     ((consp found)
+      (let ((class-directory (car found)))
+        (file-name-as-directory class-directory))))))
 
 (defun podman-runner-menu-project-from-variable (directory)
   "Return the project that `podman-runner-menu-project' declares, or nil.

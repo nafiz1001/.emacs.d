@@ -306,7 +306,8 @@ It has the dev stack, with EXTRA-FILES, and the prod stack.  The spec has
 the form that `podman-runner-menu-project-spec-p' accepts."
   (let* ((prod-file "oci/compose.prod.yaml")
          (dev-file "oci/compose.dev.yaml")
-         (dev-files (append (list prod-file dev-file) extra-files)))
+         (base-files (list prod-file dev-file))
+         (dev-files (append base-files extra-files)))
     `(:stacks ((dev :files ,dev-files
                     :project ,freezeman-podman--project
                     :service "dev" :command "bash")
@@ -1082,9 +1083,11 @@ checkout.  Else `podman-runner-menu' would take the menu in other
 projects."
   (let* ((root (freezeman--find-root))
          (expanded (expand-file-name directory))
-         (inside (file-name-as-directory expanded)))
+         (inside (file-name-as-directory expanded))
+         ;; macOS and Windows file systems ignore case by default.
+         (ignore-case (file-name-case-insensitive-p expanded)))
     ;; Not `file-in-directory-p': it needs files that exist.
-    (when (and root (string-prefix-p root inside))
+    (when (and root (string-prefix-p root inside ignore-case))
       (freezeman--menu-project-of-root root))))
 
 (add-hook 'podman-runner-menu-project-functions #'freezeman--menu-project)
