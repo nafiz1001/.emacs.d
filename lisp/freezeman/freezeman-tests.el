@@ -782,6 +782,37 @@ eslint_d 14 if Node is older than 22."
         (should-not (local-variable-p 'eglot-server-programs))
         (setq buffer-file-name nil)))))
 
+(ert-deftest freezeman-tests-eglot-command ()
+  "`freezeman-eglot' sets up the buffer, then starts Eglot."
+  (freezeman-tests--with-checkout t
+    (let ((freezeman-project-root nil)
+          (eglot-server-programs '((foo-mode "foo")))
+          (eglot-calls 0))
+      (with-temp-buffer
+        (setq buffer-file-name (file-name-concat root "backend" "a.py"))
+        (setq major-mode 'python-ts-mode)
+        ;; Load Eglot first, so the `require' in the command does not
+        ;; replace the stub.
+        (require 'eglot)
+        (cl-letf (((symbol-function 'eglot)
+                   (lambda (&rest _args) (interactive) (cl-incf eglot-calls))))
+          (freezeman-eglot))
+        (should (= eglot-calls 1))
+        (should (eq (caar eglot-server-programs) 'python-ts-mode))
+        (setq buffer-file-name nil)))))
+
+(ert-deftest freezeman-tests-eglot-command-outside-checkout ()
+  "`freezeman-eglot' signals a `user-error' and starts no Eglot."
+  (let ((freezeman-project-root "/srv/freezeman")
+        (eglot-calls 0))
+    (with-temp-buffer
+      (setq buffer-file-name "/home/me/other/a.py")
+      (cl-letf (((symbol-function 'eglot)
+                 (lambda (&rest _args) (interactive) (cl-incf eglot-calls))))
+        (should-error (freezeman-eglot) :type 'user-error))
+      (should (= eglot-calls 0))
+      (setq buffer-file-name nil))))
+
 (ert-deftest freezeman-tests-eglot-setup-outside-option-root ()
   "With `freezeman-project-root' set, a file outside it is left alone."
   (let ((freezeman-project-root "/srv/freezeman")
@@ -996,6 +1027,7 @@ text of the checked buffer."
                    (freezeman "n" freezeman-npm-start)
                    (freezeman "s" freezeman-manage-shell)
                    (freezeman "e" freezeman-manage-shell-eval)
+                   (freezeman "l" freezeman-eglot)
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "c" freezeman-npm-ci)
                    (freezeman "t" freezeman-pytest)

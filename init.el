@@ -1094,17 +1094,15 @@ to the idea heading."
 ;; them.  freezeman requires podman-runner (lisp/podman-runner), the
 ;; engine that runs the podman commands, and podman-runner-menu
 ;; (lisp/podman-runner-menu), the podman menu, so the load path has all
-;; three.
+;; three.  No hook starts Eglot: l in the menu starts it for the buffer.
 (use-package freezeman
   :ensure nil
   :load-path ("lisp/podman-runner" "lisp/podman-runner-menu"
               "lisp/freezeman")
   :commands (freezeman)
-  :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
-          . freezeman-eglot-setup)
-         ((podman-runner-events-mode freezeman-log-buffer
-                                     podman-runner-menu-log-buffer)
-          . my/so-long-minor-mode-keep-colors)))
+  :hook ((podman-runner-events-mode freezeman-log-buffer
+                                    podman-runner-menu-log-buffer)
+         . my/so-long-minor-mode-keep-colors))
 
 ;; M-x podman-runner-menu opens a transient menu of the podman commands of
 ;; the project of the current buffer.  A project declares its compose

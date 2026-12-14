@@ -26,7 +26,10 @@
 ;;   example a QuerySet, in that shell.  Return its repr text, or the
 ;;   value as Lisp data (alists and lists).  It starts the shell if it
 ;;   does not run.
-;; - `freezeman-eglot-setup': run the language servers through Eglot.
+;; - `freezeman-eglot': start Eglot in the buffer, with the language
+;;   server in `dev'.  l in `freezeman' runs it.  `freezeman-eglot-setup'
+;;   only points the buffer at those servers.  A hook of the Python and
+;;   JavaScript/TypeScript modes can call it, for a setup of each buffer.
 ;; - `freezeman-install-tools': install the language servers,
 ;;   eslint_d and debugpy.
 ;; - `freezeman-flymake-eslint-setup': show ESLint diagnostics
@@ -184,9 +187,7 @@
 ;;     :load-path ("path/to/podman-runner" "path/to/podman-runner-menu"
 ;;                 "path/to/freezeman")
 ;;     :commands (freezeman)
-;;     :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
-;;             . freezeman-eglot-setup)
-;;            (eglot-managed-mode . freezeman-flymake-eslint-setup))
+;;     :hook (eglot-managed-mode . freezeman-flymake-eslint-setup)
 ;;     :custom
 ;;     (freezeman-project-root "~/Projects/freezeman/"))
 
@@ -1509,12 +1510,11 @@ Start `dev' first if it does not run."
                          :body command-line))
     (freezeman--eglot-contact-words words python tsserver-path)))
 
-;;;###autoload
 (defun freezeman-eglot-setup ()
   "Make Eglot run the language server of this buffer in `dev'.
 Do nothing if the file of the buffer is not in a Freezeman checkout.
-Put this function on the hooks of the Python and JavaScript/TypeScript
-modes."
+`freezeman-eglot' calls this function.  A hook of the Python and
+JavaScript/TypeScript modes can call it too, to set up each buffer."
   (let ((root (freezeman--find-root)))
     (when (and root
                buffer-file-name
@@ -1524,6 +1524,26 @@ modes."
       (let ((entry (cons major-mode #'freezeman-eglot-contact))
             (global (bound-and-true-p eglot-server-programs)))
         (setq-local eglot-server-programs (cons entry global))))))
+
+(declare-function eglot "eglot")
+
+;; lisp/freezeman/freezeman-tests.el tests this command.
+;;;###autoload
+(defun freezeman-eglot ()
+  "Start Eglot in this buffer, with the language server in `dev'.
+Signal a `user-error' if the file of the buffer is not in a Freezeman
+checkout."
+  (interactive)
+  (let ((root (freezeman--find-root)))
+    (unless (and root
+                 buffer-file-name
+                 (file-in-directory-p buffer-file-name root))
+      (user-error "This buffer is not a file of a Freezeman checkout"))
+    (freezeman-eglot-setup)
+    ;; Without a prefix argument, Eglot reads `eglot-server-programs'
+    ;; of the buffer, so it finds `freezeman-eglot-contact'.
+    (require 'eglot)
+    (call-interactively #'eglot)))
 
 ;; Eglot gives a buffer one language server, so ESLint runs as a second
 ;; Flymake backend.  lisp/freezeman/freezeman-tests.el tests these
@@ -2041,6 +2061,7 @@ the application its development settings after it."
     ("s" "Django shell (manage.py shell)" freezeman-manage-shell)
     ("e" "Eval in the Django shell" freezeman-manage-shell-eval)]
    ["Tools"
+    ("l" "Eglot: language servers in dev" freezeman-eglot)
     ("i" "Install the language servers" freezeman-install-tools)
     ("c" "Install the frontend packages (npm ci)" freezeman-npm-ci)
     ("t" "Tests (pytest)..." freezeman-pytest)]
