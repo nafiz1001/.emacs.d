@@ -4,7 +4,7 @@
 
 ;; Run from the root of the Emacs configuration:
 ;;
-;;   emacs -Q --batch --eval '(setq treesit-extra-load-path (list (expand-file-name "var/treesit")))' -L lisp/podman-runner -L lisp/freezeman -l lisp/freezeman/freezeman-tests.el -f ert-run-tests-batch-and-exit
+;;   emacs -Q --batch --eval '(setq treesit-extra-load-path (list (expand-file-name "var/treesit")))' -L lisp/podman-runner -L lisp/podman-runner-menu -L lisp/freezeman -l lisp/freezeman/freezeman-tests.el -f ert-run-tests-batch-and-exit
 ;;
 ;; no-littering in init.el installs the tree-sitter grammars in
 ;; var/treesit.  -Q does not load it, so the command gives the path.
@@ -181,30 +181,42 @@ A relative extra file is relative to the root."
 (ert-deftest freezeman-tests-current-stacks ()
   "The Controller gives the options to the Model."
   (let* ((freezeman-compose-extra-files '("/opt/a.yaml"))
-         (freezeman-podman-stack 'dev)
-         (dev (freezeman--current-dev-stack "/srv/freezeman/"))
-         (menu-dev (freezeman--current-menu-stack "/srv/freezeman/")))
-    (should (equal (podman-runner-stack-files dev)
-                   (podman-runner-stack-files menu-dev)))
-    (should (member "/opt/a.yaml" (podman-runner-stack-files dev)))
-    (let* ((freezeman-podman-stack 'prod)
-           (menu-prod (freezeman--current-menu-stack "/srv/freezeman/")))
-      (should (equal (podman-runner-stack-files menu-prod)
-                     '("/srv/freezeman/oci/compose.prod.yaml"))))))
+         (dev (freezeman--current-dev-stack "/srv/freezeman/")))
+    (should (member "/opt/a.yaml" (podman-runner-stack-files dev)))))
 
-(ert-deftest freezeman-tests-model-stack-kinds ()
-  (let ((prod (freezeman--menu-stack "/srv/freezeman/" 'prod '("/x.yaml")))
-        (dev (freezeman--menu-stack "/srv/freezeman/" 'dev '("/x.yaml"))))
-    (should (equal (podman-runner-stack-files prod)
+(ert-deftest freezeman-tests-model-menu-spec ()
+  "The spec is a valid project.  The stacks have the files of Freezeman."
+  (let* ((spec (freezeman--menu-spec '("/x.yaml" "oci/b.yaml")))
+         (project (podman-runner-menu-make-project spec "/srv/freezeman/"))
+         (dev (podman-runner-menu-project-entry project 'dev))
+         (prod (podman-runner-menu-project-entry project 'prod)))
+    (should (podman-runner-menu-project-spec-p spec))
+    (should (equal (mapcar #'podman-runner-menu-entry-name
+                           (podman-runner-menu-project-entries project))
+                   '(dev prod)))
+    (should (equal (podman-runner-menu-project-name project) "freezeman"))
+    (should (equal (podman-runner-stack-files
+                    (podman-runner-menu-entry-stack dev))
+                   '("/srv/freezeman/oci/compose.prod.yaml"
+                     "/srv/freezeman/oci/compose.dev.yaml"
+                     "/x.yaml" "/srv/freezeman/oci/b.yaml")))
+    ;; The dev stack of the Model has the same files.
+    (should (equal (podman-runner-stack-files
+                    (podman-runner-menu-entry-stack dev))
+                   (podman-runner-stack-files
+                    (freezeman--dev-stack "/srv/freezeman/"
+                                          '("/x.yaml" "oci/b.yaml")))))
+    ;; The prod stack has no extra file.
+    (should (equal (podman-runner-stack-files
+                    (podman-runner-menu-entry-stack prod))
                    '("/srv/freezeman/oci/compose.prod.yaml")))
-    (should (equal (car (last (podman-runner-stack-files dev))) "/x.yaml"))
-    (should (equal (podman-runner-stack-project prod) "freezeman")))
-  (should (eq (freezeman--other-stack-kind 'dev) 'prod))
-  (should (eq (freezeman--other-stack-kind 'prod) 'dev))
-  (should (equal (freezeman--default-service 'dev) "dev"))
-  (should (equal (freezeman--default-service 'prod) "backend"))
-  (should (equal (freezeman--default-container-command 'dev) "bash"))
-  (should (equal (freezeman--default-container-command 'prod) "sh")))
+    (should (equal (podman-runner-stack-project
+                    (podman-runner-menu-entry-stack prod))
+                   "freezeman"))
+    (should (equal (podman-runner-menu-entry-service dev) "dev"))
+    (should (equal (podman-runner-menu-entry-command dev) "bash"))
+    (should (equal (podman-runner-menu-entry-service prod) "backend"))
+    (should (equal (podman-runner-menu-entry-command prod) "sh"))))
 
 (defun freezeman-tests--model-stack ()
   "Return a dev stack in /srv/freezeman/ with no extra file."
@@ -288,13 +300,6 @@ A relative extra file is relative to the root."
     (should (equal (freezeman--language-server nil)
                    "typescript-language-server"))))
 
-(ert-deftest freezeman-tests-model-args ()
-  (should (equal (freezeman--in-service-args "exec" '("-T") "dev"
-                                             '("ls" "-l"))
-                 '("exec" "-T" "dev" "ls" "-l")))
-  (should (equal (freezeman--color-logs-args '("a" "b"))
-                 '("logs" "-f" "--names" "--color" "a" "b"))))
-
 (ert-deftest freezeman-tests-model-eslint-findings ()
   "A message with a line is a finding.  The type follows the severity."
   (let* ((results (json-parse-string freezeman-tests--eslint-output
@@ -336,7 +341,6 @@ A relative extra file is relative to the root."
                    '("podman" "volume" "rm" "freezeman_pgdata")))))
 
 (ert-deftest freezeman-tests-view-text ()
-  (should (equal (freezeman--stack-description 'dev) "Stack: dev"))
   (should (equal (freezeman--stack-detail 'prod) "(prod)")))
 
 (ert-deftest freezeman-tests-compose-default-file ()
@@ -381,28 +385,6 @@ A relative extra file is relative to the root."
           (should (equal freezeman-tests--log-hook-buffers
                          (list (get-buffer freezeman--runserver-buffer)))))
       (freezeman--kill-buffer freezeman--runserver-buffer))))
-
-(ert-deftest freezeman-podman-tests-logs-log-hook ()
-  "`freezeman-log-buffer-hook' runs in the buffer of podman-compose logs."
-  (let* ((freezeman-project-root "/srv/freezeman")
-         (freezeman-podman-dry-run nil)
-         (freezeman-log-buffer-hook (list #'freezeman-tests--record-log-hook))
-         (freezeman-tests--log-hook-buffers nil)
-         (buffer-name "*freezeman-podman: logs*"))
-    (unwind-protect
-        (progn
-          (freezeman-tests--with-stubs
-            ;; The stub of the macro drops :buffer.  The hook needs it.
-            (cl-letf (((symbol-function 'make-process)
-                       (lambda (&rest args)
-                         (make-pipe-process :name "freezeman-tests-process"
-                                            :buffer (plist-get args :buffer)
-                                            :noquery t)))
-                      ((symbol-function 'pop-to-buffer) #'ignore))
-              (freezeman-podman-logs '("-f") '("dev"))))
-          (should (equal freezeman-tests--log-hook-buffers
-                         (list (get-buffer buffer-name)))))
-      (freezeman--kill-buffer buffer-name))))
 
 (ert-deftest freezeman-tests-manage-runserver-command-windows ()
   "The space in the root tests the quoting for cmd.exe.
@@ -977,10 +959,6 @@ text of the checked buffer."
     "-f" "/x/compose.emacs.yaml")
   "Compose arguments of the dev stack in the tests.")
 
-(defconst freezeman-podman-tests--compose-prod
-  '("-f" "/srv/freezeman/oci/compose.prod.yaml")
-  "Compose arguments of the prod stack in the tests.")
-
 (defun freezeman-podman-tests--kill-events-buffers ()
   "Kill the events buffers that the tests made."
   (dolist (buffer (buffer-list))
@@ -1000,7 +978,6 @@ text of the checked buffer."
   (declare (indent 0))
   `(let ((freezeman-project-root "/srv/freezeman/")
          (freezeman-compose-extra-files '("/x/compose.emacs.yaml"))
-         (freezeman-podman-stack 'dev)
          (freezeman-podman-dry-run t))
      (freezeman-podman-tests--kill-events-buffers)
      (cl-letf (((symbol-function 'message) #'ignore))
@@ -1008,56 +985,12 @@ text of the checked buffer."
            (progn ,@body)
          (freezeman-podman-tests--kill-events-buffers)))))
 
-(defun freezeman-podman-tests--compose (stack &rest words)
-  "Return the words of podman-compose for STACK followed by WORDS."
-  (let ((files (if (eq stack 'prod)
-                   freezeman-podman-tests--compose-prod
-                 freezeman-podman-tests--compose-dev)))
-    (append '("podman-compose") files words)))
-
-(ert-deftest freezeman-podman-tests-compose-up ()
-  (freezeman-podman-tests--dry
-    (should (equal (freezeman-podman-up '("-d") '("db"))
-                   (freezeman-podman-tests--compose 'dev "up" "-d" "db")))
-    (should (equal (freezeman-podman-up '("-d" "--no-recreate") nil)
-                   (freezeman-podman-tests--compose
-                    'dev "up" "-d" "--no-recreate")))))
-
-(ert-deftest freezeman-podman-tests-prod-stack ()
-  "The prod stack has no compose.emacs.yaml."
-  (freezeman-podman-tests--dry
-    (let ((freezeman-podman-stack 'prod))
-      (should (equal (freezeman-podman-up '("-d") nil)
-                     (freezeman-podman-tests--compose 'prod "up" "-d"))))))
-
-(defun freezeman-podman-tests--stack-files (stack)
-  "Stub of `podman-runner-services'.  Return the files of STACK."
-  (podman-runner-stack-files stack))
-
-(ert-deftest freezeman-podman-tests-services ()
-  "The services come from the compose files of the current stack."
-  (freezeman-podman-tests--dry
-    (cl-letf (((symbol-function 'podman-runner-services)
-               #'freezeman-podman-tests--stack-files))
-      (should (equal (freezeman-podman--services)
-                     '("/srv/freezeman/oci/compose.prod.yaml"
-                       "/srv/freezeman/oci/compose.dev.yaml"
-                       "/x/compose.emacs.yaml")))
-      (let ((freezeman-podman-stack 'prod))
-        (should (equal (freezeman-podman--services)
-                       '("/srv/freezeman/oci/compose.prod.yaml")))))))
-
-(ert-deftest freezeman-podman-tests-toggle-stack ()
-  (let ((freezeman-podman-stack 'dev))
-    (freezeman-podman-toggle-stack)
-    (should (eq freezeman-podman-stack 'prod))
-    (should (string-match-p "prod" (freezeman-podman--stack-description)))
-    (freezeman-podman-toggle-stack)
-    (should (eq freezeman-podman-stack 'dev))))
+(defun freezeman-podman-tests--compose (_stack &rest words)
+  "Return the words of podman-compose for the dev stack followed by WORDS."
+  (append '("podman-compose") freezeman-podman-tests--compose-dev words))
 
 (ert-deftest freezeman-tests-menu ()
-  "Each key of `freezeman', and the new keys of `freezeman-podman', run
-their command."
+  "Each key of `freezeman' and `freezeman-pytest' runs its command."
   (pcase-dolist (`(,menu ,key ,expected)
                  '((freezeman "r" freezeman-manage-runserver)
                    (freezeman "n" freezeman-npm-start)
@@ -1065,8 +998,13 @@ their command."
                    (freezeman "e" freezeman-manage-shell-eval)
                    (freezeman "i" freezeman-install-tools)
                    (freezeman "c" freezeman-npm-ci)
-                   (freezeman "p" freezeman-podman)
                    (freezeman "t" freezeman-pytest)
+                   (freezeman "p" freezeman-podman)
+                   (freezeman "R" freezeman-podman-restore-menu)
+                   (freezeman "T" freezeman-podman-dev-shell)
+                   (freezeman "D" freezeman-podman-db-psql)
+                   (freezeman "V" freezeman-podman-remove-db-volume)
+                   (freezeman "E" freezeman-podman-events-buffer)
                    (freezeman-pytest "a" freezeman-pytest-all)
                    (freezeman-pytest "f" freezeman-pytest-file)
                    (freezeman-pytest "c" freezeman-pytest-class)
@@ -1075,9 +1013,7 @@ their command."
                    (freezeman-pytest "s c" freezeman-pytest-select-class)
                    (freezeman-pytest "s m" freezeman-pytest-select-function)
                    (freezeman-pytest "s a" freezeman-pytest-select)
-                   (freezeman "E" freezeman-podman-events-buffer)
-                   (freezeman-podman "t" freezeman-podman-dev-shell)
-                   (freezeman-podman "D" freezeman-podman-db-psql)))
+                   (freezeman-podman-restore-menu "r" freezeman-podman-restore)))
     ;; The layout format changes between transient versions: a list or
     ;; a vector, with the properties at different places.
     (let* ((suffix (transient-get-suffix menu key))
@@ -1085,6 +1021,87 @@ their command."
            (words (flatten-tree spec))
            (command (cadr (memq :command words))))
       (should (eq command expected)))))
+
+(defvar freezeman-podman-tests--opened nil
+  "The projects that the stub of `podman-runner-menu-open' got, last first.")
+
+(defun freezeman-podman-tests--record-open (project)
+  "Stub of `podman-runner-menu-open'.  Record PROJECT."
+  (push project freezeman-podman-tests--opened))
+
+(ert-deftest freezeman-podman-tests-menu-project ()
+  "The lookup function gives the dev and prod stacks inside the checkout."
+  (let* ((freezeman-project-root "/srv/freezeman/")
+         (freezeman-compose-extra-files '("/x/compose.emacs.yaml"))
+         (project (freezeman--menu-project "/srv/freezeman/backend/"))
+         (dev (podman-runner-menu-project-entry project 'dev))
+         (prod (podman-runner-menu-project-entry project 'prod)))
+    (should (equal (podman-runner-menu-project-workdir project)
+                   "/srv/freezeman/"))
+    (should (equal (podman-runner-stack-files
+                    (podman-runner-menu-entry-stack dev))
+                   '("/srv/freezeman/oci/compose.prod.yaml"
+                     "/srv/freezeman/oci/compose.dev.yaml"
+                     "/x/compose.emacs.yaml")))
+    (should (equal (podman-runner-stack-files
+                    (podman-runner-menu-entry-stack prod))
+                   '("/srv/freezeman/oci/compose.prod.yaml")))
+    (should (freezeman--menu-project "/srv/freezeman/"))))
+
+(ert-deftest freezeman-podman-tests-menu-project-outside ()
+  "A set `freezeman-project-root' does not take the menu in other projects."
+  (let ((freezeman-project-root "/srv/freezeman/"))
+    (should-not (freezeman--menu-project "/srv/other/"))
+    (should-not (freezeman--menu-project "/srv/freezeman-other/")))
+  (freezeman-tests--with-checkout nil
+    (let ((freezeman-project-root nil))
+      (should-not (freezeman--menu-project root)))))
+
+(ert-deftest freezeman-podman-tests-menu-project-detected ()
+  "Without the option, the checkout is found from the directory."
+  (freezeman-tests--with-checkout t
+    (let ((freezeman-project-root nil)
+          (default-directory (file-name-concat root "backend/")))
+      (should (freezeman--menu-project default-directory))
+      (should (equal (podman-runner-menu-project-workdir
+                      (freezeman--menu-project default-directory))
+                     (file-name-as-directory (expand-file-name root)))))))
+
+(ert-deftest freezeman-podman-tests-menu-hook ()
+  "`podman-runner-menu' finds a checkout through the hook of this package."
+  (should (memq #'freezeman--menu-project
+                podman-runner-menu-project-functions))
+  (let ((freezeman-project-root "/srv/freezeman/")
+        (default-directory "/srv/freezeman/backend/"))
+    (let ((project (podman-runner-menu-find-project default-directory)))
+      (should (equal (podman-runner-menu-project-name project)
+                     "freezeman")))))
+
+(ert-deftest freezeman-podman-tests-open-menu ()
+  "`freezeman-podman' opens the menu for the checkout, from any buffer."
+  (let ((freezeman-project-root "/srv/freezeman/")
+        (freezeman-podman-tests--opened nil)
+        (default-directory temporary-file-directory))
+    (cl-letf (((symbol-function 'podman-runner-menu-open)
+               #'freezeman-podman-tests--record-open))
+      (freezeman-podman))
+    (should (= (length freezeman-podman-tests--opened) 1))
+    (should (equal (podman-runner-menu-project-workdir
+                    (car freezeman-podman-tests--opened))
+                   "/srv/freezeman/")))
+  (let ((freezeman-project-root nil)
+        (default-directory temporary-file-directory))
+    (cl-letf (((symbol-function 'project-current) #'ignore))
+      (should-error (freezeman-podman) :type 'user-error))))
+
+(ert-deftest freezeman-podman-tests-remove-db-volume ()
+  "The removal runs \"podman volume rm\" in the dev stack."
+  (freezeman-podman-tests--dry
+    (should (equal (freezeman-podman-remove-db-volume)
+                   '("podman" "volume" "rm" "freezeman_pgdata")))
+    (let ((text (freezeman-podman-tests--events-text "freezeman")))
+      (should (string-match-p "\\`\\[dry run\\] [0-9:.]+ (dev)" text))
+      (should (string-match-p "^podman volume rm freezeman_pgdata$" text)))))
 
 (ert-deftest freezeman-tests-dev-shell ()
   "The shell runs bash in the root of the checkout in `dev'."
@@ -1143,101 +1160,6 @@ their command."
           (should-not sql-called))
       (freezeman--kill-buffer "*freezeman psql*"))))
 
-(ert-deftest freezeman-podman-tests-compose-commands ()
-  (freezeman-podman-tests--dry
-    (should (equal (freezeman-podman-down)
-                   (freezeman-podman-tests--compose 'dev "down")))
-    (should (equal (freezeman-podman-stop '("dev"))
-                   (freezeman-podman-tests--compose 'dev "stop" "dev")))
-    (should (equal (freezeman-podman-build '("--pull" "--no-cache") '("db"))
-                   (freezeman-podman-tests--compose
-                    'dev "build" "--pull" "--no-cache" "db")))
-    (should (equal (freezeman-podman-ps)
-                   (freezeman-podman-tests--compose 'dev "ps")))
-    (should (equal (freezeman-podman-logs '("-f" "-n") '("db" "dev"))
-                   (freezeman-podman-tests--compose
-                    'dev "logs" "-f" "-n" "db" "dev")))))
-
-(ert-deftest freezeman-podman-tests-exec-and-run ()
-  (freezeman-podman-tests--dry
-    (should (equal (freezeman-podman-exec '("-T") "db" "psql -U \"a b\"")
-                   (freezeman-podman-tests--compose
-                    'dev "exec" "-e" "PODMAN_RUNNER_ID=freezeman-exec-db"
-                    "-T" "db" "psql" "-U" "a b")))
-    (should (equal (freezeman-podman-exec nil "dev" "bash")
-                   (freezeman-podman-tests--compose
-                    'dev "exec" "-e" "PODMAN_RUNNER_ID=freezeman-exec-dev"
-                    "dev" "bash")))
-    (should (equal (freezeman-podman-run '("--rm" "--no-deps") "dev" "ls")
-                   (freezeman-podman-tests--compose
-                    'dev "run" "--rm" "--no-deps" "dev" "ls")))))
-
-(ert-deftest freezeman-podman-tests-podman-commands ()
-  (freezeman-podman-tests--dry
-    (should (equal (freezeman-podman-containers) '("podman" "ps" "-a")))
-    (should (equal (freezeman-podman-images) '("podman" "images")))
-    (should (equal (freezeman-podman-volumes) '("podman" "volume" "ls")))
-    (should (equal (freezeman-podman-remove-db-volume)
-                   '("podman" "volume" "rm" "freezeman_pgdata")))
-    (should (equal (freezeman-podman-inspect-log-config "freezeman_db_1")
-                   '("podman" "inspect" "--format"
-                     "{{.HostConfig.LogConfig}}" "freezeman_db_1")))
-    (should (equal (freezeman-podman-cgroup-manager)
-                   '("podman" "info" "--format"
-                     "{{.Host.CgroupManager}}")))))
-
-(defun freezeman-podman-tests--stub-ps (names stderr-text calls)
-  "Return a function to stub `call-process' of podman ps.
-The function writes NAMES, one on each line, as output and STDERR-TEXT
-as standard error.  It saves the standard error file name and the
-program arguments in the cons CALLS, as (FILE . ARGS)."
-  (lambda (_program _infile destination _display &rest args)
-    (let ((stderr-file (cadr destination)))
-      (setcar calls stderr-file)
-      (setcdr calls args)
-      (insert (mapconcat (lambda (name) (concat name "\n")) names ""))
-      (with-temp-file stderr-file
-        (insert stderr-text))
-      0)))
-
-(defmacro freezeman-podman-tests--with-ps (names stderr-text calls &rest body)
-  "Run BODY with `call-process' stubbed as in `freezeman-podman-tests--stub-ps'."
-  (declare (indent 3))
-  `(let ((stub (freezeman-podman-tests--stub-ps ,names ,stderr-text ,calls)))
-     (cl-letf (((symbol-function 'call-process) stub)
-               ((symbol-function 'executable-find) (lambda (_program) "/bin/x")))
-       ,@body)))
-
-(ert-deftest freezeman-podman-tests-color-logs ()
-  (freezeman-podman-tests--dry
-    (let ((calls (cons nil nil)))
-      (freezeman-podman-tests--with-ps '("a_db_1" "a_dev_1") "" calls
-        (should (equal (freezeman-podman-color-logs '("a_db_1" "a_dev_1"))
-                       '("podman" "logs" "-f" "--names" "--color"
-                         "a_db_1" "a_dev_1")))
-        ;; The selected containers need no lookup.
-        (should-not (car calls))
-        (should (equal (freezeman-podman-color-logs nil)
-                       '("podman" "logs" "-f" "--names" "--color"
-                         "a_db_1" "a_dev_1")))
-        (should (equal (cdr calls)
-                       '("ps" "--format" "{{.Names}}" "--filter"
-                         "label=io.podman.compose.project=freezeman")))))))
-
-(ert-deftest freezeman-podman-tests-logs-dry-run-no-log-hook ()
-  "A dry run of the logs starts no buffer, so the hook does not run."
-  (let ((freezeman-log-buffer-hook (list #'freezeman-tests--record-log-hook))
-        (freezeman-tests--log-hook-buffers nil))
-    (freezeman-podman-tests--dry
-      (freezeman-podman-logs '("-f") '("dev")))
-    (should-not freezeman-tests--log-hook-buffers)))
-
-(ert-deftest freezeman-podman-tests-color-logs-none-running ()
-  (freezeman-podman-tests--dry
-    (let ((calls (cons nil nil)))
-      (freezeman-podman-tests--with-ps nil "" calls
-        (should-error (freezeman-podman-color-logs nil) :type 'user-error)))))
-
 (ert-deftest freezeman-podman-tests-restore-steps ()
   (freezeman-podman-tests--dry
     (let* ((steps (freezeman-podman-restore "/b/prod.pgsql.gz" t t))
@@ -1284,25 +1206,7 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
 
 (ert-deftest freezeman-podman-tests-restore-errors ()
   (freezeman-podman-tests--dry
-    (let ((freezeman-podman-stack 'prod))
-      (should-error (freezeman-podman-restore "/b/x.pgsql.gz" t t)
-                    :type 'user-error))
     (should-error (freezeman-podman-restore nil t t) :type 'user-error)))
-
-(ert-deftest freezeman-podman-tests-events-dry-run ()
-  "Two dry runs make two entries with the quoted commands."
-  (freezeman-podman-tests--dry
-    (let ((freezeman-project-root "/srv/free man/"))
-      (freezeman-podman-images)
-      (freezeman-podman-up '("-d") '("db")))
-    (let* ((text (freezeman-podman-tests--events-text "free man"))
-           (entries (split-string text "^\\[dry run\\]" t)))
-      (should (= (length entries) 2))
-      (should (string-match-p "\\`\\[dry run\\] [0-9:.]+ (dev)" text))
-      (should (string-match-p "^podman images$" text))
-      (should (string-match-p
-               "^podman-compose -f /srv/free\\\\ man/oci/compose.prod.yaml .* up -d db$"
-               text)))))
 
 (ert-deftest freezeman-podman-tests-events-restore-steps ()
   "A dry run of the restore logs each step."
@@ -2032,9 +1936,7 @@ Skip the commands with no id."
     (nreverse ids)))
 
 (ert-deftest freezeman-tests-exec-ids ()
-  "A menu exec has an id of its service, with only the allowed characters."
-  (should (equal (freezeman--exec-id "db") "freezeman-exec-db"))
-  (should (equal (freezeman--exec-id "my.svc") "freezeman-exec-my-svc"))
+  "The language servers have a fixed id."
   (should (equal (freezeman--language-server-id t) "freezeman-basedpyright"))
   (should (equal (freezeman--language-server-id nil)
                  "freezeman-typescript-language-server")))
@@ -2106,7 +2008,7 @@ Skip the commands with no id."
                        (cdr case)))))))
 
 (ert-deftest freezeman-tests-track-runner-launches ()
-  "The installs and the exec of the menu start through `podman-runner'."
+  "The installs start through `podman-runner'."
   (let ((freezeman-project-root "/srv/freezeman")
         (display-buffer-alist '((".*" display-buffer-no-window)))
         (freezeman-podman-dry-run nil))
@@ -2116,14 +2018,9 @@ Skip the commands with no id."
                           (lambda ()
                             (freezeman-tests--with-stubs
                              (freezeman-install-tools)
-                             (freezeman-npm-ci)
-                             (freezeman-podman-exec nil "db" "bash")
-                             (freezeman-podman-run '("--rm") "dev" "ls"))))
-                         '("freezeman-install-tools" "freezeman-npm-ci"
-                           "freezeman-exec-db")))
-        (dolist (name '("*freezeman install tools*" "*freezeman npm ci*"
-                        "*freezeman-podman: exec db*"
-                        "*freezeman-podman: run dev*"))
+                             (freezeman-npm-ci))))
+                         '("freezeman-install-tools" "freezeman-npm-ci")))
+        (dolist (name '("*freezeman install tools*" "*freezeman npm ci*"))
           (freezeman--kill-buffer name))))))
 
 ;;; freezeman-tests.el ends here

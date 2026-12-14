@@ -73,6 +73,8 @@
 ;; - Text of a command: `podman-runner-command-line' and
 ;;   `podman-runner-subcommand'.
 ;; - A shell in a container through TRAMP: `podman-runner-tramp-shell'.
+;; - A transient menu of these commands for a project: the package
+;;   `podman-runner-menu' (lisp/podman-runner-menu).
 ;;
 ;; Like Eglot, the package keeps one events buffer for each working
 ;; directory: "*podman-runner events: NAME*", where NAME is the directory

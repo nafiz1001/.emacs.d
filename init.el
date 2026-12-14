@@ -1092,15 +1092,27 @@ to the idea heading."
 ;; Eglot servers, in the dev container of the checkout, and its podman
 ;; commands (lisp/freezeman).  M-x freezeman opens a transient menu of
 ;; them.  freezeman requires podman-runner (lisp/podman-runner), the
-;; engine that runs the podman commands, so the load path has both.
+;; engine that runs the podman commands, and podman-runner-menu
+;; (lisp/podman-runner-menu), the podman menu, so the load path has all
+;; three.
 (use-package freezeman
   :ensure nil
-  :load-path ("lisp/podman-runner" "lisp/freezeman")
+  :load-path ("lisp/podman-runner" "lisp/podman-runner-menu"
+              "lisp/freezeman")
   :commands (freezeman)
   :hook (((python-base-mode js-base-mode typescript-ts-base-mode)
           . freezeman-eglot-setup)
-         ((podman-runner-events-mode freezeman-log-buffer)
+         ((podman-runner-events-mode freezeman-log-buffer
+                                     podman-runner-menu-log-buffer)
           . my/so-long-minor-mode-keep-colors)))
+
+;; M-x podman-runner-menu opens a transient menu of the podman commands of
+;; the project of the current buffer.  A project declares its compose
+;; stacks in .dir-locals.el (see the Commentary of podman-runner-menu.el).
+(use-package podman-runner-menu
+  :ensure nil
+  :load-path ("lisp/podman-runner" "lisp/podman-runner-menu")
+  :commands (podman-runner-menu))
 
 ;;; Late Init
 
