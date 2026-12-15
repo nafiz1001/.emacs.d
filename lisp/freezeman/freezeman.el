@@ -1509,6 +1509,25 @@ Start `dev' first if it does not run."
                       :body command-line))
     (freezeman--eglot-contact-words words python tsserver-path)))
 
+;; lisp/freezeman/freezeman-tests.el tests this function.
+(defun freezeman--eglot-managed-modes (mode programs)
+  "Return the modes part of the entry of PROGRAMS that manages MODE.
+PROGRAMS has the format of `eglot-server-programs'.  Return MODE if no
+entry manages it."
+  (or (cl-loop
+       for (modes . _contact) in programs
+       ;; Same normalization as `eglot--lookup-mode': MODES is a mode, a
+       ;; (MODE :language-id ID) list, or a list of these.
+       for items = (if (or (symbolp modes) (keywordp (cadr modes)))
+                       (list modes)
+                     modes)
+       when (cl-some (lambda (item)
+                       (let ((item-mode (car (ensure-list item))))
+                         (provided-mode-derived-p mode item-mode)))
+                     items)
+       return modes)
+      mode))
+
 (defun freezeman-eglot-setup ()
   "Make Eglot run the language server of this buffer in `dev'.
 Do nothing if the file of the buffer is not in a Freezeman checkout.
@@ -1519,9 +1538,13 @@ JavaScript/TypeScript modes can call it too, to set up each buffer."
                buffer-file-name
                (file-in-directory-p buffer-file-name root))
       ;; A buffer-local value, so other projects keep the global
-      ;; servers.  Eglot reads the variable in the buffer.
-      (let ((entry (cons major-mode #'freezeman-eglot-contact))
-            (global (bound-and-true-p eglot-server-programs)))
+      ;; servers.  Eglot reads the variable in the buffer.  The entry
+      ;; reuses the modes of the global entry: Eglot gives the server
+      ;; all of them (a .ts buffer joins the server of a .tsx buffer),
+      ;; and their language ids.
+      (let* ((global (bound-and-true-p eglot-server-programs))
+             (modes (freezeman--eglot-managed-modes major-mode global))
+             (entry (cons modes #'freezeman-eglot-contact)))
         (setq-local eglot-server-programs (cons entry global))))))
 
 (declare-function eglot "eglot")

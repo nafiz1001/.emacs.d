@@ -782,6 +782,35 @@ eslint_d 14 if Node is older than 22."
         (should-not (local-variable-p 'eglot-server-programs))
         (setq buffer-file-name nil)))))
 
+(ert-deftest freezeman-tests-eglot-setup-language-modes ()
+  "The local entry has all modes of the global entry of the language."
+  (freezeman-tests--with-checkout t
+    (let* ((freezeman-project-root nil)
+           (ts-modes '((tsx-ts-mode :language-id "typescriptreact")
+                       (typescript-ts-mode :language-id "typescript")))
+           (eglot-server-programs `((foo-mode "foo") (,ts-modes "tsls"))))
+      (with-temp-buffer
+        (setq buffer-file-name (file-name-concat root "frontend" "a.ts"))
+        (setq major-mode 'typescript-ts-mode)
+        (freezeman-eglot-setup)
+        (should (equal (car eglot-server-programs)
+                       (cons ts-modes #'freezeman-eglot-contact)))
+        (setq buffer-file-name nil)))))
+
+(ert-deftest freezeman-tests-eglot-managed-modes ()
+  "Each form of the modes part of an entry is found."
+  (let ((programs '((foo-mode "foo")
+                    ((python-mode python-ts-mode) "pyls")
+                    ((bar-mode :language-id "x") "bar"))))
+    (should (eq (freezeman--eglot-managed-modes 'foo-mode programs)
+                'foo-mode))
+    (should (equal (freezeman--eglot-managed-modes 'python-ts-mode programs)
+                   '(python-mode python-ts-mode)))
+    (should (equal (freezeman--eglot-managed-modes 'bar-mode programs)
+                   '(bar-mode :language-id "x")))
+    (should (eq (freezeman--eglot-managed-modes 'baz-mode programs)
+                'baz-mode))))
+
 (ert-deftest freezeman-tests-eglot-command ()
   "`freezeman-eglot' sets up the buffer, then starts Eglot."
   (freezeman-tests--with-checkout t
