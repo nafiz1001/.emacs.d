@@ -701,6 +701,23 @@ defaults win over `completion-styles', so clear them too."
   :hook ((emacs-lisp-mode . outline-minor-mode)
          (after-change-major-mode . my/outline-enable-for-treesit-headings)))
 
+;; Folds code blocks, such as if, else, loops and functions.
+(use-package hideshow
+  :ensure nil
+  :custom
+  (hs-show-indicators t)
+  ;; At line end. The left fringe click sets dape breakpoints, and
+  ;; outline buttons use the left margin.
+  (hs-indicator-type nil)
+  :hook (prog-mode . hs-minor-mode)
+  :config
+  ;; hs-minor-mode-map binds this click even without fringe indicators.
+  ;; It shadows the breakpoint click of `dape-breakpoint-global-mode'.
+  (keymap-unset hs-minor-mode-map "<left-fringe> <mouse-1>" t)
+  ;; outline-minor-mode also uses C-c @. Its keys lose to hideshow.
+  (keymap-unset hs-minor-mode-map "C-c @" t)
+  (keymap-set hs-minor-mode-map "C-c f" hs-prefix-map))
+
 ;; Lisp modes.
 (use-package lisp-mode
   :ensure nil
