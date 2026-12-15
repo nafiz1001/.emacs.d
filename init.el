@@ -341,7 +341,11 @@ defaults win over `completion-styles', so clear them too."
 
 ;; Git interface.
 (use-package magit
-  :ensure t)
+  :ensure t
+  :custom
+  ;; Mark changed words and whitespace with the darker refine faces, as
+  ;; VC diff buffers do.  Magit's default does not refine.
+  (magit-diff-refine-hunk 'all))
 
 ;; Opens file versions in an external diff tool such as difft or meld
 ;; (lisp/difftool).  Tests: lisp/difftool/difftool-tests.el.
