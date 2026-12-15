@@ -55,6 +55,7 @@ tree-sitter/
 var/
 eln-cache/
 projects
+projects.eld
 custom.el
 history
 recentf.eld
