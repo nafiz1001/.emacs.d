@@ -1110,14 +1110,21 @@ to the idea heading."
 ;; The predicate is in :autoload and :init, so Emacs knows the value
 ;; of `podman-menu-project' is safe before the package loads.  Else
 ;; each file of a project that declares it asks about it.
+;; C-x p P, and P in the menu of C-x p p, open the menu for a project.
 (use-package podman-menu
   :ensure nil
   :load-path ("lisp/podman-lib" "lisp/podman-menu")
-  :commands (podman-menu)
+  :commands (podman-menu podman-menu-for-project)
   :autoload (podman-menu-project-spec-p)
   :init
   (put 'podman-menu-project 'safe-local-variable
-       #'podman-menu-project-spec-p))
+       #'podman-menu-project-spec-p)
+  ;; Same keys as `podman-menu-add-project-keys'.  A call to it would
+  ;; load podman-menu and transient when project loads.
+  (with-eval-after-load 'project
+    (keymap-set project-prefix-map "P" #'podman-menu-for-project)
+    (add-to-list 'project-switch-commands
+                 '(podman-menu-for-project "Podman" ?P) t)))
 
 ;;; Late Init
 

@@ -75,17 +75,42 @@
 ;; `podman-menu-project'.  `podman-menu-open' opens the menu for a
 ;; given project.
 ;;
+;; Project key
+;; -----------
+;;
+;; `podman-menu-for-project' opens the menu for the current project of
+;; project.el.  From the menu of C-x p p, that is the chosen project.
+;; `podman-menu-add-project-keys' binds it to C-x p P and to P in the
+;; menu of C-x p p:
+;;
+;;   (with-eval-after-load 'project
+;;     (podman-menu-add-project-keys))
+;;
+;; This call loads podman-menu and transient when project loads.  To
+;; load them only at the first P, bind the same keys yourself and
+;; autoload `podman-menu-for-project':
+;;
+;;   (with-eval-after-load 'project
+;;     (keymap-set project-prefix-map "P" #'podman-menu-for-project)
+;;     (add-to-list 'project-switch-commands
+;;                  '(podman-menu-for-project "Podman" ?P) t))
+;;
 ;; The file has three sections, as the rule "Library design (MVC)" of
 ;; AGENTS.md says.  ";;;; Model" has the projects, the stacks and the
 ;; builders of arguments.  It reads no user option.  ";;;; View" has the
 ;; text that the user sees.  ";;;; Controller" has the user options, the
 ;; lookup of the project, the commands and the menus.
 ;;
-;; Example with use-package:
+;; Example with use-package, with the lazy project keys:
 ;;
 ;;   (use-package podman-menu
 ;;     :load-path ("path/to/podman-lib" "path/to/podman-menu")
-;;     :commands (podman-menu))
+;;     :commands (podman-menu podman-menu-for-project)
+;;     :init
+;;     (with-eval-after-load 'project
+;;       (keymap-set project-prefix-map "P" #'podman-menu-for-project)
+;;       (add-to-list 'project-switch-commands
+;;                    '(podman-menu-for-project "Podman" ?P) t)))
 ;;
 ;; Tests: lisp/podman-menu/podman-menu-tests.el has the command that
 ;; runs them.
@@ -95,6 +120,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'transient)
+(require 'project)
 (require 'podman-lib)
 
 ;;;; Model
@@ -719,6 +745,30 @@ The commentary of podman-menu.el tells how to declare a project."
   (interactive)
   (let ((project (podman-menu-find-project default-directory)))
     (podman-menu-open project)))
+
+;;;###autoload
+(defun podman-menu-for-project ()
+  "Open the podman menu for the current project of project.el.
+From the menu of `project-switch-project', it is the chosen project."
+  (interactive)
+  (let* ((project (project-current t))
+         (root (project-root project)))
+    ;; project-switch-project does not bind default-directory, and
+    ;; `podman-menu' reads `podman-menu-project' of the current buffer.
+    ;; So read the dir-locals of the project in a buffer of its root.
+    ;; The menu keeps the project for its suffixes.
+    (with-temp-buffer
+      (setq default-directory root)
+      (hack-dir-local-variables-non-file-buffer)
+      (podman-menu))))
+
+;;;###autoload
+(defun podman-menu-add-project-keys ()
+  "Bind `podman-menu-for-project' to P in the project keys.
+The keys are C-x p P and P in the menu of `project-switch-project'."
+  (keymap-set project-prefix-map "P" #'podman-menu-for-project)
+  (add-to-list 'project-switch-commands
+               '(podman-menu-for-project "Podman" ?P) t))
 
 (provide 'podman-menu)
 

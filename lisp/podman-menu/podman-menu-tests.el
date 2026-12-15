@@ -591,6 +591,56 @@ program arguments in the cons CALLS, as (FILE . ARGS)."
         (podman-menu-events-buffer)
         (should (equal (buffer-name shown) "*podman-lib events: app*"))))))
 
+(defvar podman-menu-tests--project-root nil
+  "Root of the project that `podman-menu-tests--find-project' returns.")
+
+(defun podman-menu-tests--find-project (_directory)
+  "Return a transient project.el project at `podman-menu-tests--project-root'."
+  (cons 'transient podman-menu-tests--project-root))
+
+(defconst podman-menu-tests--dir-locals
+  "((nil . ((podman-menu-project
+          . (:stacks ((dev :files (\"compose.yaml\")
+                           :project \"chosen\")))))))\n"
+  "A .dir-locals.el that declares a podman project.")
+
+(ert-deftest podman-menu-tests-for-project-uses-chosen-project ()
+  "The menu opens for the chosen project, not the current buffer's."
+  (let* ((chosen (make-temp-file "podman-chosen-" t))
+         (chosen-root (file-name-as-directory chosen))
+         (dir-locals (expand-file-name ".dir-locals.el" chosen-root))
+         (other (make-temp-file "podman-other-" t))
+         (opened nil))
+    (unwind-protect
+        (progn
+          (with-temp-file dir-locals
+            (insert podman-menu-tests--dir-locals))
+          (with-temp-buffer
+            ;; The current buffer is in another directory, as when
+            ;; C-x p p runs from a buffer of another project.
+            (setq default-directory (file-name-as-directory other))
+            (setq-local project-current-directory-override chosen-root)
+            (let ((podman-menu-tests--project-root chosen-root)
+                  (project-find-functions
+                   (list #'podman-menu-tests--find-project)))
+              (cl-letf (((symbol-function 'podman-menu-open)
+                         (lambda (project) (setq opened project))))
+                (podman-menu-for-project))))
+          (should opened)
+          (should (equal (podman-menu-project-workdir opened) chosen-root)))
+      (delete-directory chosen t)
+      (delete-directory other t))))
+
+(ert-deftest podman-menu-tests-add-project-keys ()
+  "C-x p P and P in the switch menu run `podman-menu-for-project'."
+  (let ((project-prefix-map (make-sparse-keymap))
+        (project-switch-commands (list '(project-find-file "Find file" ?f))))
+    (podman-menu-add-project-keys)
+    (should (eq (keymap-lookup project-prefix-map "P")
+                #'podman-menu-for-project))
+    (should (member '(podman-menu-for-project "Podman" ?P)
+                    project-switch-commands))))
+
 (provide 'podman-menu-tests)
 
 ;;; podman-menu-tests.el ends here
