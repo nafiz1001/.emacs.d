@@ -797,6 +797,44 @@ eslint_d 14 if Node is older than 22."
                        (cons ts-modes #'freezeman-eglot-contact)))
         (setq buffer-file-name nil)))))
 
+(ert-deftest freezeman-tests-eglot-setup-before-eglot-loads ()
+  "Before Eglot loads, the local entry still has the modes of the global entry.
+The test does not bind `eglot-server-programs', so it reads the default
+value of Eglot.  Other tests load Eglot, so in a full run this test
+skips.  `freezeman-tests-eglot-setup-before-eglot-loads-in-new-emacs'
+runs it in a new Emacs."
+  (skip-unless (not (featurep 'eglot)))
+  (freezeman-tests--with-checkout t
+    (let ((freezeman-project-root nil))
+      (with-temp-buffer
+        (setq buffer-file-name (file-name-concat root "frontend" "a.ts"))
+        (setq major-mode 'typescript-ts-mode)
+        (freezeman-eglot-setup)
+        (let ((modes (caar eglot-server-programs)))
+          (should (consp modes))
+          (should (assq 'tsx-ts-mode modes))
+          (should (assq 'typescript-ts-mode modes)))
+        (setq buffer-file-name nil)))))
+
+(ert-deftest freezeman-tests-eglot-setup-before-eglot-loads-in-new-emacs ()
+  "Run `freezeman-tests-eglot-setup-before-eglot-loads' in a new Emacs."
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (tests-file (locate-library "freezeman-tests.el" t))
+         (tests-dir (file-name-directory tests-file))
+         (lisp-dir (file-name-directory (directory-file-name tests-dir)))
+         (podman-lib-dir (file-name-concat lisp-dir "podman-lib"))
+         (podman-menu-dir (file-name-concat lisp-dir "podman-menu"))
+         (selector "(ert-run-tests-batch-and-exit 'freezeman-tests-eglot-setup-before-eglot-loads)"))
+    (with-temp-buffer
+      (let ((status (call-process emacs nil t nil "-Q" "--batch"
+                                  "-L" podman-lib-dir "-L" podman-menu-dir
+                                  "-L" tests-dir "-l" tests-file
+                                  "--eval" selector))
+            (output (buffer-string)))
+        (should (equal status 0))
+        (should (string-match-p "Ran 1 tests, 1 results as expected" output))
+        (should-not (string-match-p "skipped" output))))))
+
 (ert-deftest freezeman-tests-eglot-managed-modes ()
   "Each form of the modes part of an entry is found."
   (let ((programs '((foo-mode "foo")
@@ -820,7 +858,7 @@ eslint_d 14 if Node is older than 22."
       (with-temp-buffer
         (setq buffer-file-name (file-name-concat root "backend" "a.py"))
         (setq major-mode 'python-ts-mode)
-        ;; Load Eglot first, so the `require' in the command does not
+        ;; Load Eglot first, so the `require' in the setup does not
         ;; replace the stub.
         (require 'eglot)
         (cl-letf (((symbol-function 'eglot)

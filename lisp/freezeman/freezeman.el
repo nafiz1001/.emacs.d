@@ -1531,18 +1531,25 @@ entry manages it."
 (defun freezeman-eglot-setup ()
   "Make Eglot run the language server of this buffer in `dev'.
 Do nothing if the file of the buffer is not in a Freezeman checkout.
-`freezeman-eglot' calls this function.  A hook of the Python and
-JavaScript/TypeScript modes can call it too, to set up each buffer."
+Else load Eglot.  `freezeman-eglot' calls this function.  A hook of the
+Python and JavaScript/TypeScript modes can call it too, to set up each
+buffer."
   (let ((root (freezeman--find-root)))
     (when (and root
                buffer-file-name
                (file-in-directory-p buffer-file-name root))
+      ;; The modes of the entry come from the global
+      ;; `eglot-server-programs', which is void until Eglot loads.
+      ;; Without it, the first server after a restart manages only the
+      ;; major mode, and a second server starts for the other modes.
+      ;; Test: lisp/freezeman/freezeman-tests.el
+      (require 'eglot)
       ;; A buffer-local value, so other projects keep the global
       ;; servers.  Eglot reads the variable in the buffer.  The entry
       ;; reuses the modes of the global entry: Eglot gives the server
       ;; all of them (a .ts buffer joins the server of a .tsx buffer),
       ;; and their language ids.
-      (let* ((global (bound-and-true-p eglot-server-programs))
+      (let* ((global eglot-server-programs)
              (modes (freezeman--eglot-managed-modes major-mode global))
              (entry (cons modes #'freezeman-eglot-contact)))
         (setq-local eglot-server-programs (cons entry global))))))
@@ -1561,10 +1568,10 @@ checkout."
                  buffer-file-name
                  (file-in-directory-p buffer-file-name root))
       (user-error "This buffer is not a file of a Freezeman checkout"))
+    ;; This call also loads Eglot.
     (freezeman-eglot-setup)
     ;; Without a prefix argument, Eglot reads `eglot-server-programs'
     ;; of the buffer, so it finds `freezeman-eglot-contact'.
-    (require 'eglot)
     (call-interactively #'eglot)))
 
 ;; Eglot gives a buffer one language server, so ESLint runs as a second
