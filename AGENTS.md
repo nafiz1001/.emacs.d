@@ -3,8 +3,8 @@
 Emacs configuration (`early-init.el`, `init.el`).
 
 ## Running daemon
-The user sometimes runs an Emacs daemon.
-- If a daemon runs, ask before you load config changes, make temporary changes or run tests in it. Tests in the daemon help diagnose issues the user sees.
+The user sometimes runs an Emacs daemon. The user loads config changes with `M-x restart-emacs`.
+- Run `emacsclient` only to diagnose an issue that the user sees. Ask before you run it, and before you load changes, make temporary changes or run tests in the daemon.
 
 ### Sandbox
 The Bash sandbox blocks the daemon socket and hides the processes outside the sandbox.
@@ -15,45 +15,8 @@ The Bash sandbox blocks the daemon socket and hides the processes outside the sa
 
 ### Edit files
 Edit files with the direct file edit tools. `global-auto-revert-mode` in `init.el` reverts open buffers in the daemon after the edit. Do not revert them manually.
-- Before you edit an existing file, run `emacsclient --eval t`. If it fails with `can't find socket`, no daemon runs. Edit the file. If it fails for another reason, see Sandbox.
-- If a daemon runs, check for unsaved changes in the buffer of the file. If the result is `t`, stop and ask the user. This check does not need approval:
-  `emacsclient --eval '(let ((buffer (find-buffer-visiting "/abs/path/to/file"))) (and buffer (buffer-modified-p buffer)))'`
-- After the edit, ask before you evaluate the change in the daemon.
-
-### Refresh after git
-Run git in the shell. Shell git does not update VC, diff-hl or Magit in the daemon.
-- After a git write operation, run `emacsclient --eval t`. If it fails with `can't find socket`, no daemon runs. Do nothing more. If it fails for another reason, see Sandbox.
-- If a daemon runs, run `refresh.el`. Examples of write operations: `commit`, `merge`, `switch`, `stash`, `reset`, `pull`.
-- This refresh does not need approval.
-
-Write this form to `refresh.el` in the scratchpad directory. Replace the repo path. Run `emacsclient --eval "$(cat <scratchpad>/refresh.el)"`.
-
-```elisp
-(let ((root "/abs/path/to/repo/"))
-  ;; file-in-directory-p expands the default-directory of every buffer.
-  ;; For a stale TRAMP buffer, TRAMP opens a new connection.  With
-  ;; non-essential, TRAMP uses only connections that are already open.
-  (let ((non-essential t))
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (file-in-directory-p default-directory root)
-          (cond
-           ;; Revert now. global-auto-revert-mode reverts later, so the
-           ;; Magit refresh below sees stale buffers.
-           ((and buffer-file-name
-                 (not (buffer-modified-p))
-                 (not (verify-visited-file-modtime)))
-            (revert-buffer t t t))
-           (buffer-file-name
-            (vc-refresh-state)
-            (when (bound-and-true-p diff-hl-mode)
-              (diff-hl-update)))
-           ((derived-mode-p 'vc-dir-mode)
-            (vc-dir-refresh)))))))
-  (let ((default-directory root))
-    (when (fboundp 'magit-refresh-all)
-      (magit-refresh-all))))
-```
+- Before you edit existing files, ask the user with AskUserQuestion whether the daemon has unsaved changes in the buffers of these files. Name the files. Ask one time for each task. If the user says yes, wait until the user saves or discards the changes.
+- If the task changed the config (`early-init.el`, `init.el` or a file in `lisp/`), remind the user in your final reply to run `M-x restart-emacs` in the daemon. Do not evaluate the change in the daemon.
 
 ## Batch tests
 - To test a change in batch Emacs, write an ERT test file. Do not test with only `--eval` forms.
