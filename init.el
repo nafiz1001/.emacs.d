@@ -698,6 +698,9 @@ defaults win over `completion-styles', so clear them too."
     (when (and (treesit-parser-list)
                (seq-some #'local-variable-p
                          '(outline-search-function outline-regexp)))
+      ;; Headings here are code blocks, such as def and class.
+      ;; hideshow indicators already mark these lines.
+      (setq-local outline-minor-mode-use-buttons nil)
       (outline-minor-mode 1)))
   :custom
   (outline-minor-mode-cycle t)
