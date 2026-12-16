@@ -690,23 +690,21 @@ defaults win over `completion-styles', so clear them too."
 ;; Folds buffers by headings.
 (use-package outline
   :ensure nil
+  ;; Not in tree-sitter modes: their headings are code blocks, such as
+  ;; def and class, which hideshow folds. Both folds on one line show
+  ;; two ellipses, and the hideshow indicator stays open.
   :preface
-  ;; Only tree-sitter modes with headings set these variables.
-  ;; treesit-major-mode-setup sets the search function. Some
-  ;; modes, such as python-ts-mode, set their own regexp instead.
-  (defun my/outline-enable-for-treesit-headings ()
-    (when (and (treesit-parser-list)
-               (seq-some #'local-variable-p
-                         '(outline-search-function outline-regexp)))
-      ;; Headings here are code blocks, such as def and class.
-      ;; hideshow indicators already mark these lines.
-      (setq-local outline-minor-mode-use-buttons nil)
-      (outline-minor-mode 1)))
+  ;; The Elisp default regexp also makes each top-level form a heading.
+  ;; hideshow folds these forms, so keep only the ;;; comment headings.
+  ;; The space after the semicolons skips ;;;###autoload.
+  ;; Tests: test/outline-tests.el
+  (defun my/outline-enable-for-elisp-comment-headings ()
+    (setq-local outline-regexp ";;;;* [^ \t\n]")
+    (outline-minor-mode 1))
   :custom
   (outline-minor-mode-cycle t)
   (outline-minor-mode-use-buttons 'in-margin)
-  :hook ((emacs-lisp-mode . outline-minor-mode)
-         (after-change-major-mode . my/outline-enable-for-treesit-headings)))
+  :hook (emacs-lisp-mode . my/outline-enable-for-elisp-comment-headings))
 
 ;; Folds code blocks, such as if, else, loops and functions.
 (use-package hideshow
